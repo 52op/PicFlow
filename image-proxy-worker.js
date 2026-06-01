@@ -887,6 +887,7 @@ async function handleListImages(request, env, ctx, params, url, cfg) {
   const albumId = url.searchParams.get("album_id");
   const category = url.searchParams.get("category");
   const ratioGroup = url.searchParams.get("ratio_group");
+  const missingMeta = url.searchParams.get("missing_meta");
   const offset = (page - 1) * perPage;
 
   const wheres = [];
@@ -895,6 +896,7 @@ async function handleListImages(request, env, ctx, params, url, cfg) {
   if (albumId) { wheres.push("ai.album_id=?"); binds.push(albumId); }
   if (category) { wheres.push("i.category=?"); binds.push(category); }
   if (ratioGroup) { wheres.push("i.ratio_group=?"); binds.push(ratioGroup); }
+  if (missingMeta === "1") { wheres.push("(i.width IS NULL OR i.ratio_group IS NULL OR i.ratio_group='unknown' OR i.category IS NULL OR i.category='')"); }
 
   let sql, countSql;
   const whereClause = wheres.length ? "WHERE " + wheres.join(" AND ") : "";
@@ -1645,11 +1647,13 @@ async function loadImages(page){
   const albumId=document.getElementById("browseAlbumFilter")?.value||"";
   const cat=document.getElementById("browseCatFilter")?.value||"";
   const rg=document.getElementById("browseRatioFilter")?.value||"";
+  const mm=document.getElementById("browseMissingMeta")?.checked?1:0;
   state.loading=true;render();
   let path="/admin/images?page="+page+"&per_page="+state.perPage;
   if(albumId)path+="&album_id="+albumId;
   if(cat)path+="&category="+cat;
   if(rg)path+="&ratio_group="+rg;
+  if(mm)path+="&missing_meta=1";
   const r=await api("GET",path);
   if(r.images){state.images=r.images;state.totalImages=r.total;state.page=r.page}
   state.loading=false;render();
@@ -1657,6 +1661,7 @@ async function loadImages(page){
   if(albumId){const el=document.getElementById("browseAlbumFilter");if(el)el.value=albumId}
   if(cat){const el=document.getElementById("browseCatFilter");if(el)el.value=cat}
   if(rg){const el=document.getElementById("browseRatioFilter");if(el)el.value=rg}
+  if(mm){const el=document.getElementById("browseMissingMeta");if(el)el.checked=true}
   updateBrowseHash();
 }
 
@@ -1746,6 +1751,10 @@ function renderBrowse(){return\`
       <option value="tall">长竖屏</option>
       <option value="unknown">未知</option>
     </select>
+    <label style="display:flex;align-items:center;gap:4px;font-size:13px;color:#94a3b8;cursor:pointer;white-space:nowrap">
+      <input type="checkbox" id="browseMissingMeta" onchange="loadImages(1)">
+      缺元
+    </label>
     <span style="color:#64748b;font-size:13px;margin-left:auto">共 \${state.totalImages} 张</span>
   </div>
 </div>
