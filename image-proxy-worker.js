@@ -170,7 +170,7 @@ function isOriginAllowed(origin, list) {
   for (const p of list) {
     if (p === origin) return true;
     if (p.includes("*")) {
-      const re = "^" + p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^.]+") + "$";
+      const re = "^" + p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/:\\s]+") + "$";
       if (new RegExp(re).test(origin)) return true;
     }
   }
@@ -503,7 +503,20 @@ async function handleProxy(request, env, ctx, params, url, cfg) {
     return json({ error: `Host not allowed: ${parsedTarget.hostname}` }, 403);
 
   if (!cfg.disableOriginCheck && cfg.allowedOrigins.length > 0) {
-    const origin = request.headers.get("Origin") || "";
+    let origin = request.headers.get("Origin") || "";
+    if (!origin) {
+      const ref = request.headers.get("Referer") || "";
+      if (ref) try { origin = new URL(ref).origin; } catch {}
+    }
+    if (!origin) {
+      // <img> 标签请求（referrerpolicy=no-referrer）既无 Origin 也无 Referer。
+      // 此时检查 Host 是否同源，仅同源请求放行。
+      try {
+        const reqUrl = new URL(request.url);
+        const host = request.headers.get("Host") || "";
+        if (host === reqUrl.host) origin = reqUrl.origin; // 视为同源
+      } catch { /* 留空，后续 reject */ }
+    }
     if (!isOriginAllowed(origin, cfg.allowedOrigins))
       return json({ error: `Origin not allowed: ${origin}` }, 403);
   }
@@ -1736,7 +1749,7 @@ function renderBrowse(){return\`
   </div>
 </div>
 \${state.loading?'<div class="loading">加载中...</div>':state.images.length===0?'<div class="empty">暂无图片</div>':''}
-<div class="grid">\${state.images.map((img,i)=>'<div class="grid-item"><img src="/proxy?url='+encodeURIComponent(img.thumbnail||img.url)+'" loading="lazy" onclick="openLightbox('+i+')" onerror="this.style.display=\\'none\\'" referrerpolicy="no-referrer"><button class="del-btn" onclick="event.stopPropagation();doDeleteImage('+img.id+')">×</button><button class="edit-btn" onclick="event.stopPropagation();openEditModal('+img.id+')">✎</button><button class="meta-btn" onclick="event.stopPropagation();doQuickRefreshMeta('+img.id+')"'+(img.wh_id?'':' disabled title="非 Wallhaven"')+'>↻</button><div class="badge">'+(img.category||'')+'</div><div class="info">'+((img.width||'?')+'×'+(img.height||'?')+' · '+(img.purity||'?'))+'<br><span style="font-size:10px;color:#64748b">'+(img.ratio_group||'')+' · #'+img.id+'</span></div></div>').join("")}
+<div class="grid">\${state.images.map((img,i)=>'<div class="grid-item"><img src="/proxy?url='+encodeURIComponent(img.thumbnail||img.url)+'" loading="lazy" onclick="openLightbox('+i+')" onerror="this.style.display=\\'none\\'"><button class="del-btn" onclick="event.stopPropagation();doDeleteImage('+img.id+')">×</button><button class="edit-btn" onclick="event.stopPropagation();openEditModal('+img.id+')">✎</button><button class="meta-btn" onclick="event.stopPropagation();doQuickRefreshMeta('+img.id+')"'+(img.wh_id?'':' disabled title="非 Wallhaven"')+'>↻</button><div class="badge">'+(img.category||'')+'</div><div class="info">'+((img.width||'?')+'×'+(img.height||'?')+' · '+(img.purity||'?'))+'<br><span style="font-size:10px;color:#64748b">'+(img.ratio_group||'')+' · #'+img.id+'</span></div></div>').join("")}
 </div>
 \${state.totalImages>state.perPage?'<div class="pagination">':''}
 \${state.totalImages>state.perPage?'<button onclick="loadImages('+(state.page-1)+')" '+(state.page<=1?'disabled':'')+'>← 上一页</button>':''}
