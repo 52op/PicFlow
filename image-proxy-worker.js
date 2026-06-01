@@ -267,11 +267,17 @@ async function fetchWhCollections(apiKey) {
 }
 
 async function fetchCollectionPage(username, collectionId, page, apiKey) {
-  const res = await fetch(
-    `https://wallhaven.cc/api/v1/collections/${username}/${collectionId}?apikey=${apiKey}&page=${page}`,
-    { headers: { "User-Agent": "Mozilla/5.0" } },
-  );
-  if (!res.ok) throw new Error(`Failed to fetch collection: ${res.status}`);
+  const url = `https://wallhaven.cc/api/v1/collections/${username}/${collectionId}?apikey=${apiKey}&page=${page}`;
+  console.log("[sync] fetching:", url.replace(apiKey, "***"));
+  const res = await fetch(url, {
+    headers: { "User-Agent": "Mozilla/5.0" },
+  });
+  console.log("[sync] response status:", res.status);
+  if (!res.ok) {
+    const text = await res.text().catch(()=>"");
+    console.log("[sync] response body:", text.slice(0,500));
+    throw new Error(`Failed to fetch collection: ${res.status} — ${text.slice(0,200)}`);
+  }
   return await res.json();
 }
 
@@ -910,6 +916,8 @@ async function handleSyncFavorites(request, env, ctx, params, url, cfg) {
   }
 
   if (!cfg.wallhavenUsername) return json({ error: "WALLHAVEN_USERNAME not configured" }, 503);
+
+  console.log("[sync] username:", cfg.wallhavenUsername, "collectionId:", collectionId, "page:", page);
 
   try {
     const data = await fetchCollectionPage(cfg.wallhavenUsername, collectionId, page, cfg.wallhavenApiKey);
