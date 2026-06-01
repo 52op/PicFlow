@@ -1023,8 +1023,19 @@ async function handleListAlbums(request, env, ctx, params, url, cfg) {
 async function handleDeleteAlbum(request, env, ctx, params, url, cfg) {
   if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.DB) return json({ error: "DB not configured" }, 503);
-  await env.DB.prepare("DELETE FROM albums WHERE id=?").bind(params.id).run();
-  return json({ success: true });
+  const id = params.id;
+  let deletedCount = 0;
+  if (url.searchParams.get("delete_images") === "1") {
+    const related = await env.DB.prepare("SELECT image_id FROM album_images WHERE album_id=?").bind(id).all();
+    const ids = (related.results || []).map(r => r.image_id);
+    deletedCount = ids.length;
+    if (ids.length) {
+      const placeholders = ids.map(() => "?").join(",");
+      await env.DB.prepare(`DELETE FROM images WHERE id IN (${placeholders})`).bind(...ids).run();
+    }
+  }
+  await env.DB.prepare("DELETE FROM albums WHERE id=?").bind(id).run();
+  return json({ success: true, deleted_images: deletedCount });
 }
 
 // ── Admin: 向图册添加图片 ─────────────────
@@ -1871,7 +1882,7 @@ function renderAlbums(){return\`
   <h3>图册列表</h3>
   \${state.albums.length===0?'<div class="empty">暂无图册</div>':''}
   <div class="album-list">
-    \${state.albums.map(a=>'<div class="album-item"><div style="cursor:pointer;flex:1" onclick="switchTab(\\'browse\\','+a.id+')"><div class="name">'+a.name+'</div><div class="count">'+a.image_count+' 张</div></div><div class="actions"><button class="btn btn-sm outline" onclick="event.stopPropagation();doShowAlbumUrl('+a.id+',\\''+a.name.replace(/'/g,"\\'")+'\\',\\''+(a.alias||'')+'\\')" title="调用示例">🔗</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doScanAlbumMeta('+a.id+',event.shiftKey)" title="Shift+点击强制全量重刷">📡</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doTogglePublic('+a.id+','+(a.is_public?1:0)+')" title="切换公开/私有">'+(a.is_public?'\uD83C\uDF10':'\uD83D\uDD12')+'</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doEditAlbum('+a.id+')" title="编辑">✏️</button><button class="btn btn-sm btn-danger" onclick="event.stopPropagation();doDeleteAlbum('+a.id+')">删除</button></div></div>').join("")}
+    \${state.albums.map(a=>'<div class="album-item"><div style="cursor:pointer;flex:1" onclick="switchTab(\\'browse\\','+a.id+')"><div class="name">'+a.name+'</div><div class="count">'+a.image_count+' 张</div></div><div class="actions"><button class="btn btn-sm outline" onclick="event.stopPropagation();doShowAlbumUrl('+a.id+',\\''+a.name.replace(/'/g,"\\'")+'\\',\\''+(a.alias||'')+'\\')" title="调用示例">🔗</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doScanAlbumMeta('+a.id+',event.shiftKey)" title="Shift+点击强制全量重刷">📡</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doTogglePublic('+a.id+','+(a.is_public?1:0)+')" title="切换公开/私有">'+(a.is_public?'\uD83C\uDF10':'\uD83D\uDD12')+'</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doEditAlbum('+a.id+')" title="编辑">✏️</button><button class="btn btn-sm btn-danger" onclick="event.stopPropagation();doDeleteAlbum('+a.id+',event)">删除</button></div></div>').join("")}
   </div>
 </div>\`;}
 
@@ -2066,10 +2077,15 @@ window.doCreateAlbum=async function(){
   else toast(r.error,"error");
 };
 
-window.doDeleteAlbum=async function(id){
-  if(!confirm("确认删除此图册？图片本身不会删除"))return;
-  await apiDel("/admin/albums/"+id);
-  toast("已删除");
+window.doDeleteAlbum=async function(id,ev){
+  const shift=ev&&ev.shiftKey;
+  if(shift){
+    if(!confirm("⚠️ Shift+删除：将同时删除此图册下所有关联的图片（不可恢复），确认？"))return;
+  } else {
+    if(!confirm("确认删除此图册？图片本身不会删除"))return;
+  }
+  await apiDel("/admin/albums/"+id+(shift?"?delete_images=1":""));
+  toast(shift?"已删除图册及关联图片":"已删除");
   loadAlbums().then(render);
 };
 
