@@ -321,7 +321,7 @@ function mergeCookies(existing, setCookieHeaders) {
 
 // ─── 批量处理图片添加（支持任意来源）───────────
 
-async function processImageUrls(urls, apiKey, env, manualCategory) {
+async function processImageUrls(urls, apiKey, env, manualCategory, ctx) {
   const results = { total: urls.length, added: 0, skipped: 0, errors: [] };
 
   // 预查哪些 URL 已存在（D1 meta.changes 不可靠）
@@ -334,9 +334,9 @@ async function processImageUrls(urls, apiKey, env, manualCategory) {
     for (const row of r.results || []) existingMap.set(row.url, row.id);
   }
 
+  const pendingMeta = []; // whIds 需要异步补元数据
+
   for (let i = 0; i < urls.length; i += MAX_API_CONCURRENCY) {
-    // 每批之间延迟 500ms 避免 Wallhaven API 限速（45/min）
-    if (i > 0) await new Promise(r => setTimeout(r, 500));
     const chunk = urls.slice(i, i + MAX_API_CONCURRENCY);
     const items = await Promise.all(chunk.map(async (rawUrl) => {
       const u = rawUrl.trim();
@@ -355,6 +355,9 @@ async function processImageUrls(urls, apiKey, env, manualCategory) {
             purity = meta.purity || "sfw"; whCategory = meta.category;
             thumbnail = meta.thumbs?.small || thumbnail;
             tagsRaw = JSON.stringify((meta.tags || []).map(t => t.name));
+          } else if (!existingMap.has(u)) {
+            // 没取到元数据且是新增图片，稍后异步补
+            pendingMeta.push(whId);
           }
         }
       }
@@ -399,6 +402,41 @@ async function processImageUrls(urls, apiKey, env, manualCategory) {
       }
     }
   }
+
+  // 异步补元数据（在响应返回后继续执行，最多 15 分钟）
+  if (pendingMeta.length > 0 && ctx) {
+    const uniqueIds = [...new Set(pendingMeta)];
+    ctx.waitUntil((async () => {
+      for (const whId of uniqueIds) {
+        await new Promise(r => setTimeout(r, 1500)); // 尊重 45/min 限速
+        const meta = await fetchWhMetadata(whId, apiKey);
+        if (!meta) continue;
+        const ratio = meta.dimension_x && meta.dimension_y
+          ? (meta.dimension_x / meta.dimension_y).toFixed(2) : null;
+        await env.DB.prepare(`
+          UPDATE images SET width=?,height=?,ratio=?,purity=?,
+            wh_category=?,thumbnail=COALESCE(?,thumbnail),tags_raw=?,ratio_group=?
+          WHERE wh_id=? AND width IS NULL
+        `).bind(
+          meta.dimension_x, meta.dimension_y, ratio,
+          meta.purity || "sfw", meta.category || null,
+          meta.thumbs?.small || null,
+          JSON.stringify((meta.tags || []).map(t => t.name)),
+          classifyRatioGroup(meta.dimension_x, meta.dimension_y),
+          whId,
+        ).run();
+        // 补标签
+        if (meta.tags && meta.tags.length > 0) {
+          const img = await env.DB.prepare("SELECT id FROM images WHERE wh_id=?").bind(whId).first();
+          if (img) {
+            const tagStmt = env.DB.prepare("INSERT OR IGNORE INTO image_tags (image_id,tag) VALUES (?,?)");
+            await env.DB.batch(meta.tags.map(t => tagStmt.bind(img.id, t.name)));
+          }
+        }
+      }
+    })());
+  }
+
   return results;
 }
 
@@ -734,7 +772,7 @@ async function handleAddImages(request, env, ctx, params, url, cfg) {
   if (!["auto", "pc", "mobile"].includes(manualCategory)) {
     return json({ error: 'category must be auto, pc, or mobile' }, 400);
   }
-  const results = await processImageUrls(urls, cfg.wallhavenApiKey, env, manualCategory);
+  const results = await processImageUrls(urls, cfg.wallhavenApiKey, env, manualCategory, ctx);
 
   // 如果指定了图册，将本次所有图片（新增+已存在）关联到图册
   const albumId = url.searchParams.get("album_id");
@@ -993,7 +1031,7 @@ async function handleSyncFavorites(request, env, ctx, params, url, cfg) {
 
     // 处理壁纸
     const urls = wallpapers.map(w => w.path).filter(Boolean);
-    const processResults = await processImageUrls(urls, cfg.wallhavenApiKey, env, "auto");
+    const processResults = await processImageUrls(urls, cfg.wallhavenApiKey, env, "auto", ctx);
 
     // 将图片关联到图册（无论新增还是已存在）
     if (urls.length > 0) {
