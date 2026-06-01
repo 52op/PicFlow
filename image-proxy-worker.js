@@ -1,5 +1,4 @@
 const CACHE_MAX_AGE = 86400;
-const KV_COOKIE_KEY = "wallhaven_cookie";
 const MAX_API_CONCURRENCY = 3;
 const ADMIN_PAGE_HTML = getAdminPageHTML();
 let dbInitialized = false;
@@ -25,6 +24,8 @@ const routes = [
   { method: "POST",   pattern: /^\/admin\/sync\/favorites$/,                    handler: "handleSyncFavorites" },
   { method: "POST",   pattern: /^\/admin\/login$/,                              handler: "handleAdminLogin" },
   { method: "POST",   pattern: /^\/admin\/logout$/,                             handler: "handleAdminLogout" },
+  { method: "GET",    pattern: /^\/admin\/settings$/,                           handler: "handleGetSettings" },
+  { method: "POST",   pattern: /^\/admin\/settings$/,                           handler: "handleSaveSettings" },
   { method: "PATCH",  pattern: /^\/admin\/images\/(?<id>\d+)$/,                handler: "handleUpdateImage" },
   { method: "GET",    pattern: /^\/admin\/images\/(?<id>\d+)$/,                handler: "handleGetImage" },
   { method: "PUT",    pattern: /^\/admin\/albums\/(?<id>\d+)$/,                handler: "handleRenameAlbum" },
@@ -75,6 +76,11 @@ const DDL_STATEMENTS = [
     FOREIGN KEY (image_id) REFERENCES images(id) ON DELETE CASCADE
   )`,
   `CREATE INDEX IF NOT EXISTS idx_tag ON image_tags(tag)`,
+  `CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT DEFAULT (datetime('now'))
+  )`,
 ];
 
 async function ensureDB(env) {
@@ -97,15 +103,31 @@ function parseList(str) {
   return str.split(",").map(s => s.trim()).filter(Boolean);
 }
 
-function loadConfig(env) {
-  return {
+async function loadConfig(env) {
+  const cfg = {
     wallhavenApiKey: env.WALLHAVEN_API_KEY || "",
     wallhavenUsername: env.WALLHAVEN_USERNAME || "",
     adminSecret: env.ADMIN_SECRET || "",
     allowedHosts: parseList(env.ALLOWED_HOSTS),
     allowedOrigins: parseList(env.ALLOWED_ORIGINS),
     disableOriginCheck: (env.DISABLE_ORIGIN_CHECK || "").trim().toLowerCase() === "true",
+    wallhavenCookie: "",
   };
+  // D1 中的值覆盖 env 变量（首次部署无表时静默跳过）
+  if (env.DB) {
+    try {
+      const rows = await env.DB.prepare("SELECT key, value FROM settings").all();
+      if (rows.results) {
+        for (const r of rows.results) {
+          if (r.key === "admin_secret" && r.value) cfg.adminSecret = r.value;
+          if (r.key === "wallhaven_api_key" && r.value) cfg.wallhavenApiKey = r.value;
+          if (r.key === "wallhaven_username" && r.value) cfg.wallhavenUsername = r.value;
+          if (r.key === "wallhaven_cookie" && r.value) cfg.wallhavenCookie = r.value;
+        }
+      }
+    } catch {}
+  }
+  return cfg;
 }
 
 function json(body, status = 200) {
@@ -256,13 +278,18 @@ async function fetchCollectionPage(username, collectionId, page, apiKey) {
 // ─── Cookie 管理 ───────────────────────────
 
 async function getCookie(env) {
-  if (!env.KV) return "";
-  return (await env.KV.get(KV_COOKIE_KEY)) || "";
+  if (!env.DB) return "";
+  try {
+    const r = await env.DB.prepare("SELECT value FROM settings WHERE key='wallhaven_cookie'").first();
+    return r?.value || "";
+  } catch { return ""; }
 }
 
 async function saveCookie(env, cookie) {
-  if (!env.KV || !cookie) return;
-  await env.KV.put(KV_COOKIE_KEY, cookie);
+  if (!env.DB || !cookie) return;
+  try {
+    await env.DB.prepare("INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES ('wallhaven_cookie',?,datetime('now'))").bind(cookie).run();
+  } catch {}
 }
 
 function mergeCookies(existing, setCookieHeaders) {
@@ -549,7 +576,6 @@ async function handlePublicAlbums(request, env, ctx, params, url, cfg) {
 async function handleSetCookie(request, env, ctx, params, url, cfg) {
   if (!cfg.adminSecret) return json({ error: "ADMIN_SECRET not configured" }, 503);
   if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
-  if (!env.KV) return json({ error: "KV not configured" }, 503);
   const cookie = url.searchParams.get("cookie");
   if (!cookie) return json({ error: 'Missing "cookie" parameter' }, 400);
   await saveCookie(env, cookie);
@@ -561,7 +587,6 @@ async function handleSetCookie(request, env, ctx, params, url, cfg) {
 async function handleCookieStatus(request, env, ctx, params, url, cfg) {
   if (!cfg.adminSecret) return json({ error: "ADMIN_SECRET not configured" }, 503);
   if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
-  if (!env.KV) return json({ error: "KV not configured" }, 503);
   const cookie = await getCookie(env);
   return json({ has_cookie: !!cookie, preview: cookie ? cookie.slice(0, 20) + "..." : null });
 }
@@ -589,6 +614,47 @@ async function handleAdminLogout(request, env, ctx, params, url, cfg) {
     status: 200,
     headers: { "Content-Type": "application/json", "Set-Cookie": cookie },
   });
+}
+
+// ── Admin: 获取设置 ────────────────────────
+
+async function handleGetSettings(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
+  const keys = ["admin_secret","wallhaven_api_key","wallhaven_username","wallhaven_cookie"];
+  const result = {};
+  for (const k of keys) result[k] = "";
+  if (env.DB) {
+    try {
+      const rows = await env.DB.prepare(`SELECT key, value FROM settings WHERE key IN (${keys.map(()=>"?").join(",")})`).bind(...keys).all();
+      if (rows.results) for (const r of rows.results) result[r.key] = r.value;
+    } catch {}
+  }
+  // 掩码显示敏感值
+  const masked = {};
+  for (const [k, v] of Object.entries(result)) {
+    masked[k] = v ? v.slice(0, 4) + "****" : "";
+  }
+  return json({ ...masked, _has_cookie: !!result.wallhaven_cookie });
+}
+
+// ── Admin: 保存设置 ────────────────────────
+
+async function handleSaveSettings(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  let body;
+  try { body = await request.json(); }
+  catch { return json({ error: "Invalid JSON" }, 400); }
+  const allowed = ["admin_secret","wallhaven_api_key","wallhaven_username","wallhaven_cookie"];
+  const stmt = env.DB.prepare("INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES (?,?,datetime('now'))");
+  const batch = [];
+  for (const k of allowed) {
+    if (body[k] !== undefined) {
+      batch.push(stmt.bind(k, body[k]));
+    }
+  }
+  if (batch.length) await env.DB.batch(batch);
+  return json({ success: true });
 }
 
 // ── Admin: 管理页面 HTML ──────────────────
@@ -899,13 +965,13 @@ async function handleSyncFavorites(request, env, ctx, params, url, cfg) {
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
-      const cfg = loadConfig(env);
+      const cfg = await loadConfig(env);
       return handleCors(request, cfg);
     }
 
     const url = new URL(request.url);
     const pathname = url.pathname;
-    const cfg = loadConfig(env);
+    const cfg = await loadConfig(env);
     const match = matchRoute(request.method, pathname);
 
     if (!match) {
@@ -925,7 +991,7 @@ export default {
         handleCreateAlbum, handleListAlbums, handleDeleteAlbum,
         handleAddToAlbum, handleRemoveFromAlbum, handleGetImage,
         handleUpdateImage, handleRenameAlbum, handleAdminLogin,
-        handleAdminLogout, handleSyncFavorites,
+        handleAdminLogout, handleGetSettings, handleSaveSettings, handleSyncFavorites,
       };
       const fn = handlers[match.handler];
       if (!fn) return json({ error: "Handler not found" }, 500);
@@ -991,7 +1057,7 @@ textarea{width:100%;min-height:180px;padding:12px;border:1px solid #334155;borde
 .album-item .name{font-weight:500}
 .album-item .count{color:#64748b;font-size:13px}
 .album-item .actions{display:flex;gap:8px}
-input[type=text]{width:100%;padding:10px 12px;border:1px solid #334155;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:14px}
+input[type=text],input[type=password]{width:100%;padding:10px 12px;border:1px solid #334155;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:14px}
 select{padding:10px 12px;border:1px solid #334155;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:14px}
 .toast{position:fixed;bottom:24px;right:24px;padding:12px 20px;border-radius:8px;color:#fff;font-size:14px;z-index:100;animation:fadeIn .3s}
 .toast-success{background:#22c55e}
@@ -1121,7 +1187,7 @@ function render(){
   <div class="tab\${tab==="albums"?" active":""}" onclick="switchTab('albums')">📚 图册</div>
   <div class="tab\${tab==="browse"?" active":""}" onclick="switchTab('browse')">🖼 浏览</div>
   <div class="tab\${tab==="sync"?" active":""}" onclick="switchTab('sync')">🔄 Wallhaven</div>
-  <div class="tab\${tab==="cookie"?" active":""}" onclick="switchTab('cookie')">🍪 Cookie</div>
+  <div class="tab\${tab==="settings"?" active":""}" onclick="switchTab('settings')">⚙️ 设置</div>
 </div>
 <div class="content">\${renderTab(tab)}</div>\`;
 }
@@ -1131,7 +1197,7 @@ function renderTab(tab){
   if(tab==="albums")return renderAlbums();
   if(tab==="browse")return renderBrowse();
   if(tab==="sync")return renderSync();
-  if(tab==="cookie")return renderCookie();
+  if(tab==="settings")return renderSettings();
 }
 
 function renderAdd(){return\`
@@ -1219,22 +1285,24 @@ function renderSync(){return\`
   <div id="syncProgressInfo"></div>
 </div>\`;}
 
-function renderCookie(){return\`
-<div class="card">
-  <h3>Cookie 状态</h3>
-  <p style="color:#64748b;font-size:13px;margin-bottom:12px">Cookie 用于访问 Wallhaven 会员/R18 图片</p>
-  <div id="cookieStatus">查询中...</div>
-</div>
-<div class="card">
-  <h3>更新 Cookie</h3>
-  <p style="color:#64748b;font-size:13px;margin-bottom:12px">从浏览器 DevTools > Application > Cookies > wallhaven.cc 复制完整 Cookie 字符串</p>
-  <textarea id="cookieInput" placeholder="remember_token=xxx; laravel_session=xxx" style="min-height:80px"></textarea>
-  <button class="btn btn-primary mt-12" onclick="doSetCookie()">保存 Cookie</button>
-  <div id="cookieResult" class="mt-12"></div>
+function renderSettings(){return\`
+<div class="card" id="settingsTab">
+  <h3>系统设置</h3>
+  <p style="color:#64748b;font-size:13px;margin-bottom:12px">所有设置保存在 D1 数据库中，会覆盖环境变量值</p>
+  <label>管理密钥 (admin_secret)</label>
+  <input type="password" id="setAdminSecret" placeholder="留空则不修改">
+  <label>Wallhaven API Key</label>
+  <input type="text" id="setApiKey" placeholder="留空则不修改">
+  <label>Wallhaven 用户名</label>
+  <input type="text" id="setUsername" placeholder="留空则不修改">
+  <label>Wallhaven Cookie（用于访问 R18 图片）</label>
+  <textarea id="setCookie" placeholder="remember_token=xxx; laravel_session=xxx" style="min-height:60px"></textarea>
+  <div id="settingsStatus" style="font-size:13px;color:#94a3b8;margin-top:8px"></div>
+  <button class="btn btn-primary mt-12" onclick="doSaveSettings()">保存设置</button>
 </div>\`;}
 
 // ─── Actions ───
-window.switchTab=function(t,albumId){state.tab=t;render();if(t==="browse"){if(albumId){const s=document.getElementById("browseAlbumFilter");if(s)s.value=albumId}loadImages(1)}if(t==="albums")loadAlbums().then(render);if(t==="cookie")loadCookieStatus()};
+window.switchTab=function(t,albumId){state.tab=t;render();if(t==="browse"){if(albumId){const s=document.getElementById("browseAlbumFilter");if(s)s.value=albumId}loadImages(1)}if(t==="albums")loadAlbums().then(render);if(t==="settings")loadSettings()};
 window.doAdd=async function(){
   const text=document.getElementById("addUrls").value;
   if(!text.trim())return toast("请先粘贴图片地址","error");
@@ -1419,21 +1487,37 @@ window.doSyncPage=async function(collId,page){
   }
 };
 
-window.loadCookieStatus=async function(){
-  const div=document.getElementById("cookieStatus");
+// ─── 设置管理 ───
+window.loadSettings=async function(){
+  const div=document.getElementById("settingsStatus");
   if(!div)return;
-  div.textContent="查询中...";
-  const r=await api("GET","/admin/cookie-status");
-  div.innerHTML=r.has_cookie?'<span style="color:#22c55e">✅ Cookie 存在</span> 预览: '+r.preview:'<span style="color:#ef4444">❌ Cookie 未设置或已过期</span>';
+  div.textContent="加载中...";
+  const r=await api("GET","/admin/settings");
+  if(r.error)return div.textContent="加载失败: "+r.error;
+  const elApi=document.getElementById("setApiKey");
+  const elUser=document.getElementById("setUsername");
+  const elCookie=document.getElementById("setCookie");
+  const elSecret=document.getElementById("setAdminSecret");
+  if(elApi)elApi.placeholder=r.wallhaven_api_key||"未设置";
+  if(elUser)elUser.placeholder=r.wallhaven_username||"未设置";
+  if(elSecret)elSecret.placeholder="当前: "+(r.admin_secret||"未设置");
+  if(elCookie)elCookie.placeholder=r._has_cookie?"Cookie 已设置，留空不修改":"未设置 Cookie";
+  div.innerHTML='当前: API Key <b>'+(r.wallhaven_api_key||'<span style="color:#ef4444">未设置</span>')+'</b> · 用户名 <b>'+(r.wallhaven_username||'<span style="color:#ef4444">未设置</span>')+'</b> · Cookie <b>'+(r._has_cookie?'<span style="color:#22c55e">✅</span>':'<span style="color:#ef4444">❌</span>')+'</b>';
 };
-
-window.doSetCookie=async function(){
-  const cookie=document.getElementById("cookieInput").value.trim();
-  if(!cookie)return toast("请粘贴 Cookie 字符串","error");
-  const r=await fetch("/admin/set-cookie?cookie="+encodeURIComponent(cookie));
-  const data=await r.json();
-  if(data.success){toast("Cookie 已保存");loadCookieStatus();document.getElementById("cookieInput").value=""}
-  else toast(data.error||"保存失败","error");
+window.doSaveSettings=async function(){
+  const body={};
+  const vSecret=document.getElementById("setAdminSecret")?.value;
+  const vApi=document.getElementById("setApiKey")?.value;
+  const vUser=document.getElementById("setUsername")?.value;
+  const vCookie=document.getElementById("setCookie")?.value;
+  if(vSecret)body.admin_secret=vSecret;
+  if(vApi)body.wallhaven_api_key=vApi;
+  if(vUser)body.wallhaven_username=vUser;
+  if(vCookie)body.wallhaven_cookie=vCookie;
+  if(!Object.keys(body).length)return toast("没有要保存的内容","error");
+  const r=await api("POST","/admin/settings",body);
+  if(r.success){toast("设置已保存，部分配置需要重新登录或刷新");loadSettings();document.querySelectorAll("#settingsTab input,#settingsTab textarea").forEach(e=>e.value="")}
+  else toast(r.error||"保存失败","error");
 };
 
 // ─── Init ───
