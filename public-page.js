@@ -27,7 +27,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;b
       ? '<div class="empty">暂无公开图册</div>'
       : albums.map(a => {
           const cover = a.cover || '';
-          const href = baseUrl + '/album/' + a.id;
+          const key = a.alias || a.id;
+          const href = baseUrl + '/album/' + key;
           return `<a class="card" href="${href}">
             <div class="card-cover">${
               cover
@@ -46,8 +47,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;b
 }
 
 export function getPublicAlbumHTML(album, images, baseUrl) {
+  const albumKey = album.alias || album.id;
   const imagesJson = JSON.stringify(images.map(i => ({
-    url: i.url, thumbnail: i.thumbnail, width: i.width, height: i.height, category: i.category, purity: i.purity,
+    url: i.url, thumbnail: i.thumbnail, width: i.width, height: i.height,
+    category: i.category, purity: i.purity, ratio_group: i.ratio_group,
   })));
 
   return `<!DOCTYPE html>
@@ -61,6 +64,13 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;b
 .header a{color:#3b82f6;text-decoration:none;font-size:14px;padding:6px 12px;border:1px solid #3b82f6;border-radius:6px}
 .header a:hover{background:#3b82f6;color:#fff}
 .header h1{font-size:18px;flex:1}
+.desc{font-size:13px;color:#94a3b8;margin-top:2px}
+.filter-bar{display:flex;align-items:center;gap:8px;padding:10px 20px;background:#1e293b;border-bottom:1px solid #334155;flex-wrap:wrap}
+.filter-bar select{background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 10px;font-size:13px;outline:none;cursor:pointer}
+.filter-bar select:hover{border-color:#3b82f6}
+.filter-bar .count{font-size:13px;color:#64748b;margin-left:auto;display:flex;align-items:center;gap:6px}
+.filter-bar .hint-btn{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;background:#334155;color:#94a3b8;font-size:12px;cursor:pointer;border:none;transition:background .15s}
+.filter-bar .hint-btn:hover{background:#3b82f6;color:#fff}
 .grid{max-width:1400px;margin:0 auto;padding:20px;display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px}
 .grid-item{position:relative;aspect-ratio:4/3;border-radius:8px;overflow:hidden;cursor:pointer;background:#1e293b;border:1px solid #334155;transition:border-color .15s}
 .grid-item:hover{border-color:#3b82f6}
@@ -77,20 +87,52 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;b
 #lb .lb-prev{left:8px}
 #lb .lb-next{right:8px}
 #lb .lb-info{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);color:#94a3b8;font-size:13px;background:rgba(0,0,0,.7);padding:6px 14px;border-radius:20px}
+/* modal */
+.modal-overlay{position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.6);z-index:99999;display:flex;align-items:center;justify-content:center}
+.modal{background:#1e293b;border-radius:12px;padding:24px;max-width:520px;width:90%;border:1px solid #334155;max-height:80vh;overflow-y:auto}
+.modal h3{font-size:16px;margin-bottom:8px}
+.modal label{font-size:12px;color:#94a3b8}
+.url-row{display:flex;gap:8px;margin-top:4px;margin-bottom:8px}
+.url-inp{flex:1;font-size:12px;padding:6px 8px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px}
+.url-inp:focus{outline:none;border-color:#3b82f6}
 </style></head>
 <body>
 <div class="header">
   <a href="${baseUrl}/">← 返回</a>
-  <h1>${escHtml(album.name)}</h1>
-  <span style="font-size:13px;color:#64748b">${images.length} 张</span>
+  <h1>${escHtml(album.name)}${album.description ? '<div class="desc">' + escHtml(album.description) + '</div>' : ''}</h1>
+  <span class="count" style="font-size:13px;color:#64748b;white-space:nowrap">${images.length} 张<button class="hint-btn" onclick="showHint()" title="调用示例">?</button></span>
+</div>
+<div class="filter-bar">
+  <select id="filterCat" onchange="applyFilters()">
+    <option value="">全部类别</option>
+    <option value="pc">PC</option>
+    <option value="mobile">Mobile</option>
+  </select>
+  <select id="filterRatio" onchange="applyFilters()">
+    <option value="">全部比例</option>
+    <option value="16:9">16:9</option>
+    <option value="16:10">16:10</option>
+    <option value="4:3">4:3</option>
+    <option value="3:2">3:2</option>
+    <option value="21:9">21:9</option>
+    <option value="1:1">1:1</option>
+    <option value="9:16">9:16</option>
+  </select>
+  <select id="filterPurity" onchange="applyFilters()">
+    <option value="">全部纯度</option>
+    <option value="sfw">SFW</option>
+    <option value="nsfw">NSFW</option>
+    <option value="sketchy">Sketchy</option>
+  </select>
+  <span class="count"><span id="filteredCount">${images.length}</span> / ${images.length} 张</span>
 </div>
 ${
   images.length === 0
     ? '<div class="empty">此图册暂无图片</div>'
-    : `<div class="grid">${images.map((img, i) => {
+    : `<div class="grid" id="imgGrid">${images.map((img, i) => {
         const thumb = img.thumbnail || img.url;
         const label = (img.category || '') + (img.purity && img.purity !== 'sfw' ? ' · ' + img.purity : '');
-        return `<div class="grid-item" onclick="openLB(${i})">
+        return `<div class="grid-item" data-category="${img.category||''}" data-ratio="${img.ratio_group||''}" data-purity="${img.purity||''}" onclick="openLB(${i})">
           <img src="${baseUrl}/proxy?url=${encodeURIComponent(thumb)}" loading="lazy" onerror="this.style.display='none'">
           ${label ? '<div class="badge">' + label + '</div>' : ''}
         </div>`;
@@ -104,8 +146,16 @@ function openLB(i){_idx=i;const img=_imgs[i];document.getElementById('lb').class
 function closeLB(){document.getElementById('lb').className='lb'}
 function prevLB(){if(_idx>0){_idx--;const img=_imgs[_idx];document.getElementById('lbImg').src='${baseUrl}/proxy?url='+encodeURIComponent(img.url);updateLBInfo()}}
 function nextLB(){if(_idx<_imgs.length-1){_idx++;const img=_imgs[_idx];document.getElementById('lbImg').src='${baseUrl}/proxy?url='+encodeURIComponent(img.url);updateLBInfo()}}
-function updateLBInfo(){const info=_idx+1+'/'+_imgs.length+(_imgs[_idx].width?' | '+_imgs[_idx].width+'×'+_imgs[_idx].height:'');document.getElementById('lbInfo').textContent=info}
+function updateLBInfo(){const info=_idx+1+'/'+_imgs.length+(_imgs[_idx].width?' | '+_imgs[_idx].width+'\u00d7'+_imgs[_idx].height:'');document.getElementById('lbInfo').textContent=info}
 document.addEventListener('keydown',function(e){if(document.getElementById('lb').className!=='lb open')return;if(e.key==='Escape')closeLB();if(e.key==='ArrowLeft')prevLB();if(e.key==='ArrowRight')nextLB()});
+function applyFilters(){const cat=document.getElementById('filterCat').value;const rat=document.getElementById('filterRatio').value;const pur=document.getElementById('filterPurity').value;let visible=0;document.querySelectorAll('#imgGrid .grid-item').forEach(el=>{const ok=(!cat||el.dataset.category===cat)&&(!rat||el.dataset.ratio===rat)&&(!pur||el.dataset.purity===pur);el.style.display=ok?'':'none';if(ok)visible++});document.getElementById('filteredCount').textContent=visible}
+function showHint(){const base='${baseUrl}';const key='${albumKey}';const h=document.createElement('div');h.innerHTML='<div class="modal-overlay" onclick="if(event.target===this)this.remove()"><div class="modal"><h3 style="margin-bottom:12px">\uD83D\uDCCE 调用示例</h3>'
++'<label>JSON — 随机一张图</label><div class="url-row"><input class="inp url-inp" readonly value="'+base+'/random?album='+key+'" id="hint1"><button class="btn btn-sm btn-primary" onclick="var i=document.getElementById(\\'hint1\\');i.select();navigator.clipboard?.writeText(i.value);this.textContent=\\'\u2713\\';setTimeout(()=>this.textContent=\\'复制\\',1500)">复制</button></div>'
++'<label>JSON — 指定横屏 pc</label><div class="url-row"><input class="inp url-inp" readonly value="'+base+'/random?album='+key+'&category=pc" id="hint2"><button class="btn btn-sm btn-primary" onclick="var i=document.getElementById(\\'hint2\\');i.select();navigator.clipboard?.writeText(i.value);this.textContent=\\'\u2713\\';setTimeout(()=>this.textContent=\\'复制\\',1500)">复制</button></div>'
++'<label>JSON — 指定比例 wide</label><div class="url-row"><input class="inp url-inp" readonly value="'+base+'/random?album='+key+'&ratio_group=16:9" id="hint3"><button class="btn btn-sm btn-primary" onclick="var i=document.getElementById(\\'hint3\\');i.select();navigator.clipboard?.writeText(i.value);this.textContent=\\'\u2713\\';setTimeout(()=>this.textContent=\\'复制\\',1500)">复制</button></div>'
++'<label>302 直接跳转图片</label><div class="url-row"><input class="inp url-inp" readonly value="'+base+'/random?album='+key+'&redirect=1" id="hint4"><button class="btn btn-sm btn-primary" onclick="var i=document.getElementById(\\'hint4\\');i.select();navigator.clipboard?.writeText(i.value);this.textContent=\\'\u2713\\';setTimeout(()=>this.textContent=\\'复制\\',1500)">复制</button></div>'
++'<label>列出图册所有图片（JSON）</label><div class="url-row"><input class="inp url-inp" readonly value="'+base+'/api/albums/'+key+'" id="hint5"><button class="btn btn-sm btn-primary" onclick="var i=document.getElementById(\\'hint5\\');i.select();navigator.clipboard?.writeText(i.value);this.textContent=\\'\u2713\\';setTimeout(()=>this.textContent=\\'复制\\',1500)">复制</button></div>'
++'<div style="margin-top:16px;text-align:right"><button class="btn btn-primary" onclick="this.closest(\\'.modal-overlay\\').remove()">关闭</button></div></div></div>';document.body.appendChild(h.firstElementChild)}
 </script>
 </body></html>`;
 }
