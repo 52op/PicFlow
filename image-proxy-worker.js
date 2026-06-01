@@ -21,6 +21,7 @@ const routes = [
   { method: "DELETE", pattern: /^\/admin\/albums\/(?<id>\d+)$/,                handler: "handleDeleteAlbum" },
   { method: "POST",   pattern: /^\/admin\/albums\/(?<id>\d+)\/images$/,        handler: "handleAddToAlbum" },
   { method: "POST",   pattern: /^\/admin\/albums\/(?<id>\d+)\/scan-meta$/,     handler: "handleScanAlbumMeta" },
+  { method: "GET",    pattern: /^\/admin\/albums\/(?<id>\d+)\/scan-meta\/status$/, handler: "handleScanAlbumMetaStatus" },
   { method: "DELETE", pattern: /^\/admin\/albums\/(?<id>\d+)\/images\/(?<imgId>\d+)$/, handler: "handleRemoveFromAlbum" },
   { method: "POST",   pattern: /^\/admin\/sync\/favorites$/,                    handler: "handleSyncFavorites" },
   { method: "POST",   pattern: /^\/admin\/login$/,                              handler: "handleAdminLogin" },
@@ -611,6 +612,16 @@ async function handleRandom(request, env, ctx, params, url, cfg) {
       binds.push(album);
     }
   }
+  if (ratioGroup) {
+    const rgList = ratioGroup.split(",").filter(Boolean);
+    if (rgList.length === 1) {
+      wheres.push("i.ratio_group = ?"); binds.push(rgList[0]);
+    } else {
+      wheres.push(`i.ratio_group IN (${rgList.map(() => "?").join(",")})`);
+      binds.push(...rgList);
+    }
+  }
+
   if (tag) {
     const list = tag.split(",").filter(Boolean);
     if (list.length) {
@@ -1045,42 +1056,70 @@ async function handleRenameAlbum(request, env, ctx, params, url, cfg) {
   return json({ success: true });
 }
 
-async function handleScanAlbumMeta(request, env, ctx, params, url, cfg) {
-  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
-  if (!env.DB) return json({ error: "DB not configured" }, 503);
-  if (!cfg.wallhavenApiKey) return json({ error: "API key not configured" }, 503);
-  const albumId = params.id;
+// ── 扫描补元 ──────────────────────────
 
-  const missing = await env.DB.prepare(`
-    SELECT i.id,i.wh_id FROM images i
-    JOIN album_images ai ON ai.image_id=i.id
-    WHERE ai.album_id=? AND i.wh_id IS NOT NULL AND i.width IS NULL
-  `).bind(albumId).all();
-  const whIds = (missing.results || []).map(r => r.wh_id).filter(Boolean);
-  const uniqueIds = [...new Set(whIds)];
-  if (uniqueIds.length === 0) return json({ success: true, message: "没有需要补元的图片" });
+const SCAN_BATCH_SIZE = 8;     // 每批处理张数（8×1.5s≈12s，安全边界）
+const SCAN_DELAY_MS   = 1500;  // 单张间隔，Wallhaven API 限速友好
+const SCAN_STALE_MS   = 120_000; // 2 分钟无更新视为 stale
 
-  // 先处理 30 张（同步，用户可见结果），余量走 waitUntil 后台补
-  const MAX_INLINE = 30;
-  const inline = uniqueIds.slice(0, MAX_INLINE);
-  const background = uniqueIds.slice(MAX_INLINE);
-  const results = { total: uniqueIds.length, inline: 0, failed: 0, background: background.length };
+/** 更新 D1 settings 中的任务进度（读-改-写，try-catch 防并发崩溃） */
+async function updateTaskProgress(db, taskKey, doneInc, failedInc, status) {
+  try {
+    const row = await db.prepare("SELECT value FROM settings WHERE key=?").bind(taskKey).first();
+    if (!row) return;
+    const state = JSON.parse(row.value);
+    if (doneInc)   state.done   = (state.done   || 0) + doneInc;
+    if (failedInc) state.failed = (state.failed || 0) + failedInc;
+    if (status)    state.status = status;
+    state.updatedAt = Date.now();
+    await db.prepare("UPDATE settings SET value=?,updated_at=datetime('now') WHERE key=?")
+      .bind(JSON.stringify(state), taskKey).run();
+  } catch {}
+}
 
-  for (const whId of inline) {
-    await new Promise(r => setTimeout(r, 1500));
+/** 处理一批 whIds，完成后将剩余写回 D1，由 handleScanAlbumMeta（首次）和 status 轮询（续批）触发 */
+async function processScanBatch(env, taskKey, apiKey) {
+  const db = env.DB;
+  const row = await db.prepare("SELECT value FROM settings WHERE key=?").bind(taskKey).first();
+  if (!row) return;
+  const taskState = JSON.parse(row.value);
+  if (taskState.status !== "running") return;
+
+  const pending = taskState.pending || [];
+  if (!pending.length) { await updateTaskProgress(db, taskKey, 0, 0, "done"); return; }
+
+  const batch = pending.splice(0, SCAN_BATCH_SIZE);
+  // 先写回剩余列表，让前端轮询能看到最新进度
+  taskState.pending = pending;
+  taskState.updatedAt = Date.now();
+  await db.prepare("UPDATE settings SET value=?,updated_at=datetime('now') WHERE key=?")
+    .bind(JSON.stringify(taskState), taskKey).run();
+
+  let doneInc = 0, failedInc = 0;
+  for (const whId of batch) {
+    if (SCAN_DELAY_MS > 0) await new Promise(r => setTimeout(r, SCAN_DELAY_MS));
     try {
-      const meta = await fetchWhMetadata(whId, cfg.wallhavenApiKey);
-      if (!meta) { results.failed++; continue; }
+      const meta = await fetchWhMetadata(whId, apiKey);
+      if (!meta) { failedInc++; continue; }
       const ratio = meta.dimension_x && meta.dimension_y
         ? (meta.dimension_x / meta.dimension_y).toFixed(2) : null;
-      await env.DB.prepare(`
-        UPDATE images SET width=?,height=?,ratio=?,purity=?,
-          wh_category=?,thumbnail=COALESCE(?,thumbnail),tags_raw=?,ratio_group=?,
-          category=COALESCE(?,category)
-        WHERE wh_id=? AND width IS NULL
+      // COALESCE 仅在目标列为 NULL 时填充，已有值的不覆盖
+      await db.prepare(`
+        UPDATE images
+        SET width      = COALESCE(width, ?),
+            height     = COALESCE(height, ?),
+            ratio      = COALESCE(ratio, ?),
+            purity     = COALESCE(purity, ?),
+            wh_category= COALESCE(wh_category, ?),
+            thumbnail  = COALESCE(thumbnail, ?),
+            tags_raw   = CASE WHEN tags_raw='[]' OR tags_raw IS NULL THEN ? ELSE tags_raw END,
+            ratio_group= COALESCE(NULLIF(ratio_group,'unknown'), ?),
+            category   = COALESCE(NULLIF(category,'pc'), ?)
+        WHERE wh_id = ?
       `).bind(
         meta.dimension_x, meta.dimension_y, ratio,
-        meta.purity || "sfw", meta.category || null,
+        meta.purity || "sfw",
+        meta.category || null,
         meta.thumbs?.small || null,
         JSON.stringify((meta.tags || []).map(t => t.name)),
         classifyRatioGroup(meta.dimension_x, meta.dimension_y),
@@ -1088,29 +1127,114 @@ async function handleScanAlbumMeta(request, env, ctx, params, url, cfg) {
         whId,
       ).run();
       if (meta.tags && meta.tags.length > 0) {
-        const img = await env.DB.prepare("SELECT id FROM images WHERE wh_id=?").bind(whId).first();
+        const img = await db.prepare("SELECT id FROM images WHERE wh_id=?").bind(whId).first();
         if (img) {
-          const tagStmt = env.DB.prepare("INSERT OR IGNORE INTO image_tags (image_id,tag) VALUES (?,?)");
-          await env.DB.batch(meta.tags.map(t => tagStmt.bind(img.id, t.name)));
+          const tagStmt = db.prepare("INSERT OR IGNORE INTO image_tags (image_id,tag) VALUES (?,?)");
+          await db.batch(meta.tags.map(t => tagStmt.bind(img.id, t.name)));
         }
       }
-      results.inline++;
-    } catch(e) {
-      results.failed++;
+      doneInc++;
+    } catch {
+      failedInc++;
     }
   }
 
-  if (background.length > 0) {
-    ctx.waitUntil(refreshMetadataBatch(background, cfg.wallhavenApiKey, env));
+  await updateTaskProgress(db, taskKey, doneInc, failedInc);
+
+  if (pending.length > 0) {
+    // 还有剩余，标记 hasPending 让前端轮询触发下一批
+    const updated = await db.prepare("SELECT value FROM settings WHERE key=?").bind(taskKey).first();
+    if (updated) {
+      const s = JSON.parse(updated.value);
+      s.hasPending = true;
+      s.updatedAt = Date.now();
+      await db.prepare("UPDATE settings SET value=?,updated_at=datetime('now') WHERE key=?")
+        .bind(JSON.stringify(s), taskKey).run();
+    }
+  } else {
+    await updateTaskProgress(db, taskKey, 0, 0, "done");
+  }
+}
+
+async function handleScanAlbumMeta(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  if (!cfg.wallhavenApiKey) return json({ error: "API key not configured" }, 503);
+
+  const albumId = params.id;
+  const forceAll = url.searchParams.get("force") === "1";
+
+  // force=1 时强制扫描所有，否则只补缺失项
+  const sql = forceAll
+    ? `SELECT DISTINCT i.wh_id FROM images i
+       JOIN album_images ai ON ai.image_id=i.id
+       WHERE ai.album_id=? AND i.wh_id IS NOT NULL`
+    : `SELECT DISTINCT i.wh_id FROM images i
+       JOIN album_images ai ON ai.image_id=i.id
+       WHERE ai.album_id=? AND i.wh_id IS NOT NULL
+         AND (i.width IS NULL OR i.thumbnail IS NULL OR i.ratio_group='unknown' OR i.ratio_group IS NULL)`;
+
+  const missing = await env.DB.prepare(sql).bind(albumId).all();
+  const uniqueIds = [...new Set((missing.results || []).map(r => r.wh_id).filter(Boolean))];
+  if (uniqueIds.length === 0) return json({ success: true, message: "没有需要补元的图片", total: 0 });
+
+  const taskKey = "task:scan_album_" + albumId;
+  const initState = {
+    status: "running",
+    total: uniqueIds.length,
+    done: 0,
+    failed: 0,
+    hasPending: uniqueIds.length > SCAN_BATCH_SIZE,
+    pending: uniqueIds,
+    updatedAt: Date.now(),
+  };
+  await env.DB.prepare(
+    "INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES (?,?,datetime('now'))"
+  ).bind(taskKey, JSON.stringify(initState)).run();
+
+  ctx.waitUntil(processScanBatch(env, taskKey, cfg.wallhavenApiKey));
+
+  return json({
+    success: true,
+    taskKey,
+    total: uniqueIds.length,
+    batchSize: SCAN_BATCH_SIZE,
+    message: "补元任务已启动，每批 " + SCAN_BATCH_SIZE + " 张，共 " + uniqueIds.length + " 张",
+  });
+}
+
+async function handleScanAlbumMetaStatus(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+
+  const taskKey = "task:scan_album_" + params.id;
+  const row = await env.DB.prepare("SELECT value FROM settings WHERE key=?").bind(taskKey).first();
+  if (!row) return json({ success: true, status: "no_task" });
+
+  const state = JSON.parse(row.value);
+  const elapsed = Date.now() - (state.updatedAt || 0);
+
+  // 自动续批：有剩余且未超时 → 清除标记并触发下一批
+  if (state.status === "running" && state.hasPending && elapsed < SCAN_STALE_MS) {
+    if (!cfg.wallhavenApiKey) return json({ success: true, ...state, status: "error", error: "API key missing" });
+    state.hasPending = false;
+    state.updatedAt = Date.now();
+    await env.DB.prepare("UPDATE settings SET value=?,updated_at=datetime('now') WHERE key=?")
+      .bind(JSON.stringify(state), taskKey).run();
+    ctx.waitUntil(processScanBatch(env, taskKey, cfg.wallhavenApiKey));
   }
 
-  let message;
-  if (results.background > 0) {
-    message = `已补元: ${results.inline} 张，失败: ${results.failed}，剩余 ${results.background} 后台刷新中`;
-  } else {
-    message = `已补元: ${results.inline} 张，失败: ${results.failed}`;
-  }
-  return json({ success: true, ...results, message });
+  if (state.status === "running" && elapsed > SCAN_STALE_MS) state.status = "stale";
+
+  return json({
+    success: true,
+    status: state.status,
+    total: state.total,
+    done: state.done,
+    failed: state.failed,
+    remaining: (state.pending || []).length,
+    updatedAt: state.updatedAt,
+  });
 }
 
 // ── Admin: 同步 Wallhaven 收藏 ─────────────
@@ -1221,7 +1345,7 @@ export default {
         handleAddToAlbum, handleRemoveFromAlbum, handleGetImage,
         handleUpdateImage, handleRenameAlbum, handleAdminLogin,
         handleAdminLogout, handleGetSettings, handleSaveSettings, handleSyncFavorites,
-        handleRefreshImageMeta, handleScanAlbumMeta,
+        handleRefreshImageMeta, handleScanAlbumMeta, handleScanAlbumMetaStatus,
       };
       const fn = handlers[match.handler];
       if (!fn) return json({ error: "Handler not found" }, 500);
@@ -1334,7 +1458,12 @@ hr{border:none;border-top:1px solid #334155;margin:16px 0}
 .modal-card .radio-group label{display:flex;align-items:center;gap:4px;cursor:pointer;margin:0;font-size:13px;color:#94a3b8}
 .modal-card .modal-img{margin-top:12px;max-height:120px;border-radius:6px}
 .modal-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:20px}
-.scan-status{padding:12px;background:#1e293b;border:1px solid #334155;border-radius:8px;margin-bottom:12px;color:#e2e8f0;font-size:14px}
+.scan-status{padding:12px;border:1px solid #334155;border-radius:8px;margin-bottom:12px;font-size:14px;background:#1e293b;color:#e2e8f0}
+.scan-status.running{background:#1e293b;color:#facc15;border-color:#facc15}
+.scan-status.done{background:#052e16;color:#86efac;border-color:#22c55e}
+.scan-status.error{background:#450a0a;color:#fca5a5;border-color:#ef4444}
+@keyframes spin{to{transform:rotate(360deg)}}
+.scan-status .spin{display:inline-block;animation:spin 1s linear infinite}
 </style></head>
 <body>
 <div id="app"></div>
@@ -1387,7 +1516,7 @@ if(!SCRIPT_MODE){
 }
 
 // ─── App ───
-const state={tab:"add",albums:[],images:[],totalImages:0,page:1,perPage:24,loading:false,syncCollections:[],catRadio:"auto"};
+const state={tab:"add",albums:[],images:[],totalImages:0,page:1,perPage:24,loading:false,syncCollections:[],catRadio:"auto",currentScanAlbum:0,scanPoll:null};
 const lb={open:false,images:[],index:0,zoom:1,rot:0}; // lightbox state
 
 const app=document.getElementById("app");
@@ -1475,7 +1604,7 @@ function renderAlbums(){return\`
   <h3>图册列表</h3>
   \${state.albums.length===0?'<div class="empty">暂无图册</div>':''}
   <div class="album-list">
-    \${state.albums.map(a=>'<div class="album-item"><div style="cursor:pointer;flex:1" onclick="switchTab(\\'browse\\','+a.id+')"><div class="name">'+a.name+'</div><div class="count">'+a.image_count+' 张</div></div><div class="actions"><button class="btn btn-sm outline" onclick="event.stopPropagation();doShowAlbumUrl('+a.id+',\\''+a.name.replace(/'/g,"\\'")+'\\')">🔗</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doScanAlbumMeta('+a.id+')">📡</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doRenameAlbum('+a.id+')">✏️</button><button class="btn btn-sm btn-danger" onclick="event.stopPropagation();doDeleteAlbum('+a.id+')">删除</button></div></div>').join("")}
+    \${state.albums.map(a=>'<div class="album-item"><div style="cursor:pointer;flex:1" onclick="switchTab(\\'browse\\','+a.id+')"><div class="name">'+a.name+'</div><div class="count">'+a.image_count+' 张</div></div><div class="actions"><button class="btn btn-sm outline" onclick="event.stopPropagation();doShowAlbumUrl('+a.id+',\\''+a.name.replace(/'/g,"\\'")+'\\')">🔗</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doScanAlbumMeta('+a.id+',event.shiftKey)" title="Shift+点击强制全量重刷">📡</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doRenameAlbum('+a.id+')">✏️</button><button class="btn btn-sm btn-danger" onclick="event.stopPropagation();doDeleteAlbum('+a.id+')">删除</button></div></div>').join("")}
   </div>
 </div>\`;}
 
@@ -1542,7 +1671,47 @@ function renderSettings(){return\`
 </div>\`;}
 
 // ─── Actions ───
-window.switchTab=function(t,albumId){state.tab=t;render();if(t==="browse"){if(albumId){const s=document.getElementById("browseAlbumFilter");if(s)s.value=albumId}loadImages(1)}if(t==="albums")loadAlbums().then(render);if(t==="settings")loadSettings()};
+function scanBar(){const e=document.getElementById("scanBar");return e}
+function showScanBar(html){let e=scanBar();if(!e){e=document.createElement("div");e.id="scanBar";e.className="scan-status";const c=document.querySelector(".content");if(c)c.insertBefore(e,c.firstChild)}e.innerHTML=html;return e}
+function scanStopPoll(){if(state.scanPoll){clearInterval(state.scanPoll);state.scanPoll=null}}
+async function scanResumePoll(albumId){
+  if(!albumId)return;
+  const s=await api("GET","/admin/albums/"+albumId+"/scan-meta/status");
+  if(s.status==="running"){
+    showScanBar('<span class="spin">\u27F3</span> 恢复轮询: '+s.done+"/"+s.total+(s.failed?", 失败 "+s.failed:""));
+    state.currentScanAlbum=albumId;startScanPolling(albumId);
+  }else if(s.status==="done"){
+    scanStopPoll();state.currentScanAlbum=0;
+    const e=showScanBar("&#9989; 完成: "+s.done+"/"+s.total+(s.failed?", 失败 "+s.failed:""));
+    setTimeout(()=>{if(e.parentNode)e.remove()},30000);
+  }else if(s.status==="stale"||s.status==="no_task"){state.currentScanAlbum=0}
+}
+function startScanPolling(albumId){
+  scanStopPoll();
+  state.currentScanAlbum=albumId;
+  state.scanPoll=setInterval(async()=>{
+    try{
+      const s=await api("GET","/admin/albums/"+albumId+"/scan-meta/status");
+      if(s.status==="running"){
+        const e=scanBar();
+        const remainText=s.remaining!=null?' [剩余 '+s.remaining+' 张]':'';
+        if(e)e.innerHTML='<span class="spin">\u27F3</span> 扫描中: '+s.done+"/"+s.total+(s.failed?", 失败 "+s.failed:"")+remainText;
+        else startScanPolling(albumId);
+      } else if(s.status==="done"||s.status==="stale"){
+        scanStopPoll();state.currentScanAlbum=0;
+        const e=showScanBar("&#9989; 补元完成: "+s.done+"/"+s.total+(s.failed?", 失败 "+s.failed:""));
+        e.className="scan-status done";
+        setTimeout(()=>{if(e&&e.parentNode)e.remove()},30000);
+        loadAlbums();
+      } else {
+        scanStopPoll();state.currentScanAlbum=0;
+        const e=scanBar();
+        if(e){e.className="scan-status error";e.textContent="\u274C 任务异常"}
+      }
+    }catch(e){}
+  },2000);
+}
+window.switchTab=function(t,albumId){state.tab=t;render();if(t==="browse"){if(albumId){const s=document.getElementById("browseAlbumFilter");if(s)s.value=albumId}loadImages(1)}if(t==="albums"){loadAlbums().then(render);if(state.currentScanAlbum)scanResumePoll(state.currentScanAlbum)}if(t==="settings")loadSettings()};
 
 window.doShowAlbumUrl=function(id,name){
   const base=location.origin;
@@ -1605,23 +1774,13 @@ window.doDeleteAlbum=async function(id){
   loadAlbums().then(render);
 };
 
-window.doScanAlbumMeta=async function(albumId){
-  const el=document.createElement("div");
-  el.className="scan-status";
-  el.textContent="正在扫描缺失元数据 ...";
-  const list=document.querySelector(".album-list");
-  if(list&&list.parentNode)list.parentNode.insertBefore(el,list);
-  const r=await apiPost("/admin/albums/"+albumId+"/scan-meta");
-  if(r.success){
-    if(r.inline===0&&r.background===0){el.textContent="没有需要补元的图片";el.style.borderColor="#64748b"}
-    else if(r.background>0){el.textContent="已补元: "+r.inline+" 张, 失败: "+r.failed+", 剩余 "+r.background+" 张后台刷新中; 稍后回到此页查看";el.style.borderColor="#f59e0b"}
-    else{el.textContent="已补元: "+r.inline+" 张, 失败: "+r.failed;el.style.borderColor="#22c55e"}
-    loadAlbums();
-  } else {
-    el.textContent="扫描失败: "+(r.error||"未知错误");
-    el.style.borderColor="#ef4444";
-  }
-  setTimeout(()=>{if(el.parentNode)el.remove()},12000);
+window.doScanAlbumMeta=async function(albumId,force){
+  showScanBar('<span class="spin">\u27F3</span> 正在启动补元扫描'+(force?'[强制]':'')+'...');
+  const r=await apiPost("/admin/albums/"+albumId+"/scan-meta"+(force?"?force=1":""));
+  if(!r.success){const e=scanBar();if(e){e.className="scan-status error";e.textContent="\u274C "+(r.error||"启动失败")}setTimeout(()=>{if(e&&e.parentNode)e.remove()},8000);return}
+  if(r.total===0){const e=scanBar();if(e){e.className="scan-status done";e.textContent="没有需要补元的图片"}setTimeout(()=>{if(e&&e.parentNode)e.remove()},5000);return}
+  showScanBar('<span class="spin">\u27F3</span> 扫描中: 0/'+r.total+(r.batchSize?' [每批 '+r.batchSize+' 张]':''));
+  startScanPolling(albumId);
 };
 
 window.doDeleteImage=async function(id){
