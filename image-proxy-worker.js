@@ -24,6 +24,7 @@ const routes = [
   { method: "DELETE", pattern: /^\/admin\/albums\/(?<id>\d+)\/images\/(?<imgId>\d+)$/, handler: "handleRemoveFromAlbum" },
   { method: "POST",   pattern: /^\/admin\/sync\/favorites$/,                    handler: "handleSyncFavorites" },
   { method: "POST",   pattern: /^\/admin\/login$/,                              handler: "handleAdminLogin" },
+  { method: "POST",   pattern: /^\/admin\/logout$/,                             handler: "handleAdminLogout" },
   { method: "PATCH",  pattern: /^\/admin\/images\/(?<id>\d+)$/,                handler: "handleUpdateImage" },
   { method: "GET",    pattern: /^\/admin\/images\/(?<id>\d+)$/,                handler: "handleGetImage" },
   { method: "PUT",    pattern: /^\/admin\/albums\/(?<id>\d+)$/,                handler: "handleRenameAlbum" },
@@ -580,6 +581,16 @@ async function handleAdminLogin(request, env, ctx, params, url, cfg) {
   });
 }
 
+// ── Admin: 退出登录 ────────────────────────
+
+async function handleAdminLogout(request, env, ctx, params, url, cfg) {
+  const cookie = `admin_token=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`;
+  return new Response(JSON.stringify({ success: true }), {
+    status: 200,
+    headers: { "Content-Type": "application/json", "Set-Cookie": cookie },
+  });
+}
+
 // ── Admin: 管理页面 HTML ──────────────────
 
 async function handleAdminPage(request, env, ctx, params, url, cfg) {
@@ -913,7 +924,8 @@ export default {
         handleAddImages, handleDeleteImage, handleListImages,
         handleCreateAlbum, handleListAlbums, handleDeleteAlbum,
         handleAddToAlbum, handleRemoveFromAlbum, handleGetImage,
-        handleUpdateImage, handleRenameAlbum, handleAdminLogin, handleSyncFavorites,
+        handleUpdateImage, handleRenameAlbum, handleAdminLogin,
+        handleAdminLogout, handleSyncFavorites,
       };
       const fn = handlers[match.handler];
       if (!fn) return json({ error: "Handler not found" }, 500);
@@ -1061,6 +1073,10 @@ if(!SCRIPT_MODE){
       document.getElementById("authError").classList.remove("hidden");
     }
   };
+  window.doLogout=async function(){
+    await fetch("/admin/logout",{method:"POST"});
+    location.reload();
+  };
   throw null; // stop rendering
 }
 
@@ -1098,7 +1114,7 @@ function render(){
   app.innerHTML=\`
 <div class="header">
   <h1>🖼 图片代理管理</h1>
-  <span class="user">总数: \${state.totalImages||0}</span>
+  <span class="user">总数: \${state.totalImages||0} | <a href="#" onclick="event.preventDefault();doLogout()" style="color:#ef4444;text-decoration:none">退出</a></span>
 </div>
 <div class="tabs">
   <div class="tab\${tab==="add"?" active":""}" onclick="switchTab('add')">📥 批量添加</div>
@@ -1378,7 +1394,7 @@ window.saveEditModal=async function(){
 window.doListCollections=async function(){
   const div=document.getElementById("syncCollectionsList");
   div.innerHTML='<div class="loading">加载中...</div>';
-  const r=await api("GET","/admin/sync/favorites");
+  const r=await api("POST","/admin/sync/favorites");
   if(r.collections){
     if(!r.collections.length){div.innerHTML='<div class="empty">无收藏，或 WALLHAVEN_API_KEY 配置有误</div>';return}
     div.innerHTML='<div style="display:grid;gap:8px">'+r.collections.map(c=>'<div class="album-item"><div><div class="name">'+c.label+'</div><div class="count">'+c.count+' 张'+(c.public?' · 公开':' · 私密')+'</div></div><div class="actions"><button class="btn btn-sm btn-primary" onclick="doSyncPage('+c.id+',1)">同步第1页</button></div></div>').join("")+'</div>';
