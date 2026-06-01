@@ -1095,7 +1095,7 @@ async function handlePublicAlbum(request, env, ctx, params, url, cfg) {
   if (!album) return new Response("Album not found", { status: 404 });
   const r = await env.DB.prepare(`
     SELECT i.* FROM images i JOIN album_images ai ON ai.image_id=i.id
-    WHERE ai.album_id=? ORDER BY ai.id
+    WHERE ai.album_id=? ORDER BY ai.rowid
   `).bind(params.id).all();
   const html = getPublicAlbumHTML(album, r.results || [], url.origin);
   return new Response(html, { headers: { "Content-Type": "text/html;charset=utf-8" } });
