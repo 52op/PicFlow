@@ -323,7 +323,20 @@ function mergeCookies(existing, setCookieHeaders) {
 
 async function processImageUrls(urls, apiKey, env, manualCategory) {
   const results = { total: urls.length, added: 0, skipped: 0, errors: [] };
+
+  // 预查哪些 URL 已存在（D1 meta.changes 不可靠）
+  const existingMap = new Map();
+  for (let i = 0; i < urls.length; i += 99) {
+    const batch = urls.slice(i, i + 99);
+    const r = await env.DB.prepare(
+      `SELECT url,id FROM images WHERE url IN (${batch.map(() => "?").join(",")})`
+    ).bind(...batch).all();
+    for (const row of r.results || []) existingMap.set(row.url, row.id);
+  }
+
   for (let i = 0; i < urls.length; i += MAX_API_CONCURRENCY) {
+    // 每批之间延迟 500ms 避免 Wallhaven API 限速（45/min）
+    if (i > 0) await new Promise(r => setTimeout(r, 500));
     const chunk = urls.slice(i, i + MAX_API_CONCURRENCY);
     const items = await Promise.all(chunk.map(async (rawUrl) => {
       const u = rawUrl.trim();
@@ -358,15 +371,17 @@ async function processImageUrls(urls, apiKey, env, manualCategory) {
     for (const item of items) {
       if (!item) continue;
       try {
-        const r = await env.DB.prepare(`
-          INSERT OR IGNORE INTO images (wh_id,source,url,thumbnail,width,height,ratio,category,ratio_group,purity,wh_category,tags_raw)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-        `).bind(
-          item.whId, item.source, item.url, item.thumbnail,
-          item.width, item.height, item.ratio, item.category,
-          item.ratio_group, item.purity, item.whCategory, item.tagsRaw,
-        ).run();
-        if (r.meta.changes > 0) {
+        if (existingMap.has(item.url)) {
+          results.skipped++;
+        } else {
+          const r = await env.DB.prepare(`
+            INSERT INTO images (wh_id,source,url,thumbnail,width,height,ratio,category,ratio_group,purity,wh_category,tags_raw)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+          `).bind(
+            item.whId, item.source, item.url, item.thumbnail,
+            item.width, item.height, item.ratio, item.category,
+            item.ratio_group, item.purity, item.whCategory, item.tagsRaw,
+          ).run();
           const newId = r.meta.last_row_id;
           if (item.tagsRaw !== "[]") {
             const tags = JSON.parse(item.tagsRaw);
@@ -378,8 +393,6 @@ async function processImageUrls(urls, apiKey, env, manualCategory) {
             }
           }
           results.added++;
-        } else {
-          results.skipped++;
         }
       } catch (e) {
         results.errors.push({ url: item.url, error: e.message });
@@ -725,18 +738,31 @@ async function handleAddImages(request, env, ctx, params, url, cfg) {
 
   // 如果指定了图册，将本次所有图片（新增+已存在）关联到图册
   const albumId = url.searchParams.get("album_id");
+  let linked = 0;
   if (albumId && results.total > 0) {
-    const ids = await env.DB.prepare(
-      `SELECT id FROM images WHERE url IN (${urls.map(() => "?").join(",")})`
-    ).bind(...urls).all();
-    if (ids.results && ids.results.length > 0) {
-      const stmt = env.DB.prepare("INSERT OR IGNORE INTO album_images (album_id,image_id) VALUES (?,?)");
-      await env.DB.batch(ids.results.map(img => stmt.bind(albumId, img.id)));
+    // 分批查找图库 ID，避免 D1 绑定变量超限（最多 100）
+    const allIds = [];
+    const batchSize = 90;
+    for (let i = 0; i < urls.length; i += batchSize) {
+      const batch = urls.slice(i, i + batchSize);
+      const ids = await env.DB.prepare(
+        `SELECT id FROM images WHERE url IN (${batch.map(() => "?").join(",")})`
+      ).bind(...batch).all();
+      if (ids.results) allIds.push(...ids.results);
+    }
+    if (allIds.length > 0) {
+      // 分批关联图册，同样避免 D1 batch 超限
+      for (let i = 0; i < allIds.length; i += batchSize) {
+        const batch = allIds.slice(i, i + batchSize);
+        const stmt = env.DB.prepare("INSERT OR IGNORE INTO album_images (album_id,image_id) VALUES (?,?)");
+        const batchResult = await env.DB.batch(batch.map(img => stmt.bind(albumId, img.id)));
+        linked += batchResult.reduce((n, r) => n + (r.meta?.changes || 0), 0);
+      }
       await env.DB.prepare("UPDATE albums SET updated_at=datetime('now') WHERE id=?").bind(albumId).run();
     }
   }
 
-  return json({ success: true, ...results });
+  return json({ success: true, ...results, linked });
 }
 
 // ── Admin: 删除图片 ──────────────────────
@@ -969,8 +995,8 @@ async function handleSyncFavorites(request, env, ctx, params, url, cfg) {
     const urls = wallpapers.map(w => w.path).filter(Boolean);
     const processResults = await processImageUrls(urls, cfg.wallhavenApiKey, env, "auto");
 
-    // 将新图片加入图册
-    if (processResults.added > 0) {
+    // 将图片关联到图册（无论新增还是已存在）
+    if (urls.length > 0) {
       const newImages = await env.DB.prepare(
         `SELECT id FROM images WHERE url IN (${urls.map(() => "?").join(",")})`
       ).bind(...urls).all();
@@ -1380,8 +1406,8 @@ window.doAdd=async function(){
     if(albumId)params.album_id=albumId;
     const r=await fetch("/admin/images/add?"+qs(params),{method:"POST",body:text});
     const data=await r.json();
-    document.getElementById("addResult").innerHTML='<div style="font-size:13px;color:'+(data.success?'#22c55e':'#ef4444')+'">添加: '+data.added+' 跳过: '+data.skipped+' 错误: '+data.errors?.length+'</div>';
-    toast("添加完成: "+data.added+" 张");
+    document.getElementById("addResult").innerHTML='<div style="font-size:13px;color:'+(data.success?'#22c55e':'#ef4444')+'">新增: '+data.added+' | 已存在: '+data.skipped+(data.linked?' | 关联图册: '+data.linked:'')+' | 错误: '+(data.errors?.length||0)+'</div>';
+    toast("添加完成: "+(data.added||data.linked)+" 张");
     loadAlbums();
   } catch(e) {
     toast("请求失败: "+e.message,"error");
