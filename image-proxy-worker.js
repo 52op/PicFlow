@@ -267,7 +267,7 @@ async function fetchWhCollections(apiKey) {
 }
 
 async function fetchCollectionPage(username, collectionId, page, apiKey) {
-  const url = `https://wallhaven.cc/api/v1/collections/${username}/${collectionId}?apikey=${apiKey}&page=${page}`;
+  const url = `https://wallhaven.cc/api/v1/collections/${username}/${collectionId}?apikey=${apiKey}&page=${page}&purity=111`;
   console.log("[sync] fetching:", url.replace(apiKey, "***"));
   const res = await fetch(url, {
     headers: { "User-Agent": "Mozilla/5.0" },
@@ -1045,8 +1045,11 @@ textarea{width:100%;min-height:180px;padding:12px;border:1px solid #334155;borde
 .btn-danger{background:#ef4444;color:#fff}
 .btn-danger:hover{background:#dc2626}
 .btn-sm{padding:6px 12px;font-size:12px}
+.outline{background:transparent;border:1px solid #3b82f6;color:#3b82f6}
+.outline:hover{background:#3b82f6;color:#fff}
 .mt-12{margin-top:12px}
 .mb-12{margin-bottom:12px}
+.ml-4{margin-left:4px}
 .flex{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px}
 .grid-item{background:#0f172a;border-radius:8px;overflow:hidden;position:relative}
@@ -1473,7 +1476,7 @@ window.doListCollections=async function(){
   const r=await api("POST","/admin/sync/favorites");
   if(r.collections){
     if(!r.collections.length){div.innerHTML='<div class="empty">无收藏，或 WALLHAVEN_API_KEY 配置有误</div>';return}
-    div.innerHTML='<div style="display:grid;gap:8px">'+r.collections.map(c=>'<div class="album-item"><div><div class="name">'+c.label+'</div><div class="count">'+c.count+' 张'+(c.public?' · 公开':' · 私密')+'</div></div><div class="actions"><button class="btn btn-sm btn-primary" onclick="doSyncPage('+c.id+',1)">同步第1页</button></div></div>').join("")+'</div>';
+    div.innerHTML='<div style="display:grid;gap:8px">'+r.collections.map(c=>'<div class="album-item"><div><div class="name">'+c.label+'</div><div class="count">'+c.count+' 张'+(c.public?' · 公开':' · 私密')+'</div></div><div class="actions"><button class="btn btn-sm btn-primary" onclick="doSyncPage('+c.id+',1)">同步第1页</button><button class="btn btn-sm outline ml-4" onclick="doSyncAll('+c.id+')">同步全部</button></div></div>').join("")+'</div>';
     state.syncCollections=r.collections;
   } else {
     div.innerHTML='<div style="color:#ef4444">'+(r.error||"获取失败")+'</div>';
@@ -1486,13 +1489,34 @@ window.doSyncPage=async function(collId,page){
   div.style.display="block";
   info.innerHTML='<span class="loading">同步第 '+page+' 页...</span>';
   const r=await apiPost("/admin/sync/favorites?collection_id="+collId+"&page="+page);
-  info.innerHTML='<div class="sync-info">页面: '+r.page+'/'+r.total_pages+' | 新增: '+r.added+' | 跳过: '+r.skipped+' | 错误: '+r.errors?.length+'</div>';
+  info.innerHTML='<div class="sync-info">页面: '+r.page+'/'+r.total_pages+' | 新增: '+r.added+' | 跳过: '+r.skipped+' | 错误: '+(r.errors?.length||0)+'</div>';
   if(r.success&&r.album)toast('已同步到图册 "'+r.album+'"');
   else toast(r.error||"同步失败","error");
   loadAlbums();
   if(r.page&&r.total_pages&&r.page<r.total_pages){
     info.innerHTML+='<button class="btn btn-sm btn-primary mt-12" onclick="doSyncPage('+collId+','+(r.page+1)+')">继续同步第 '+(r.page+1)+' 页</button>';
   }
+};
+
+window.doSyncAll=async function(collId){
+  const div=document.getElementById("syncProgress");
+  const info=document.getElementById("syncProgressInfo");
+  div.style.display="block";
+  info.innerHTML='<span class="loading">正在同步全部...</span>';
+  let page=1,lastPage=1,addedTotal=0,skippedTotal=0;
+  for(;;){
+    info.innerHTML='<span class="loading">同步中... 第 '+page+' 页</span>';
+    const r=await apiPost("/admin/sync/favorites?collection_id="+collId+"&page="+page);
+    addedTotal+=r.added||0;skippedTotal+=r.skipped||0;
+    lastPage=r.total_pages||1;
+    info.innerHTML='<div class="sync-info">进度: '+page+'/'+lastPage+' 页 | 新增: '+addedTotal+' | 跳过: '+skippedTotal+'</div>';
+    if(!r.success) break;
+    if(page>=lastPage) break;
+    page++;
+  }
+  info.innerHTML='<div class="sync-info">同步完成: '+lastPage+' 页 | 新增: '+addedTotal+' | 跳过: '+skippedTotal+'</div>';
+  toast('同步完成，共新增 '+addedTotal+' 张');
+  loadAlbums();
 };
 
 // ─── 设置管理 ───
