@@ -1956,6 +1956,7 @@ window.doAdd=async function(){
   const text=document.getElementById("addUrls").value;
   if(!text.trim())return toast("请先粘贴图片地址","error");
   const albumId=document.getElementById("addAlbum").value;
+  if(!albumId)return toast("请先选择目标图册","error");
   const cat=state.catRadio||"auto";
   const btn=document.getElementById("addBtn");
   btn.disabled=true;btn.textContent="处理中...";
