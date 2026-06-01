@@ -41,13 +41,15 @@ const DDL_STATEMENTS = [
     wh_id TEXT, source TEXT NOT NULL DEFAULT 'unknown',
     url TEXT NOT NULL, thumbnail TEXT,
     width INTEGER, height INTEGER, ratio TEXT,
-    category TEXT DEFAULT 'pc', purity TEXT DEFAULT 'sfw',
+    category TEXT DEFAULT 'pc', ratio_group TEXT DEFAULT 'unknown',
+    purity TEXT DEFAULT 'sfw',
     wh_category TEXT, tags_raw TEXT DEFAULT '[]',
     created_at TEXT DEFAULT (datetime('now'))
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_img_url ON images(url)`,
   `CREATE INDEX IF NOT EXISTS idx_img_category ON images(category)`,
   `CREATE INDEX IF NOT EXISTS idx_img_purity ON images(purity)`,
+  `CREATE INDEX IF NOT EXISTS idx_img_ratio_group ON images(ratio_group)`,
   `CREATE TABLE IF NOT EXISTS albums (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE, description TEXT DEFAULT '',
@@ -76,6 +78,9 @@ async function ensureDB(env) {
   for (const sql of DDL_STATEMENTS) {
     await env.DB.prepare(sql).run();
   }
+  // migration: add ratio_group to existing tables (safe to re-run)
+  try { await env.DB.prepare("ALTER TABLE images ADD COLUMN ratio_group TEXT DEFAULT 'unknown'").run(); } catch {}
+  try { await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_img_ratio_group ON images(ratio_group)").run(); } catch {}
   dbInitialized = true;
   return true;
 }
@@ -205,6 +210,22 @@ function classifyCategory(width, height) {
   return width > height ? "pc" : "mobile";
 }
 
+function classifyRatioGroup(width, height) {
+  if (!width || !height) return "unknown";
+  const r = width / height;
+  // 竖屏 / portrait
+  if (width < height) {
+    if (r <= 0.5) return "tall";
+    return "portrait";
+  }
+  // 近方屏
+  if (r < 1.26) return "square";
+  // 横屏 / PC
+  if (r < 2.0) return "standard";
+  if (r < 3.0) return "ultrawide";
+  return "superwide";
+}
+
 async function fetchWhCollections(apiKey) {
   const res = await fetch(`https://wallhaven.cc/api/v1/collections?apikey=${apiKey}`, {
     headers: { "User-Agent": "Mozilla/5.0" },
@@ -280,7 +301,6 @@ async function processImageUrls(urls, apiKey, env, manualCategory) {
           }
         }
       }
-
       const source = isWh ? "wallhaven" : "unknown";
       let category;
       if (manualCategory && manualCategory !== "auto") {
@@ -289,18 +309,18 @@ async function processImageUrls(urls, apiKey, env, manualCategory) {
         category = classifyCategory(width, height);
       }
       const ratio = width && height ? (width / height).toFixed(2) : null;
-      return { whId, source, url: u, thumbnail, width, height, ratio, category, purity, whCategory, tagsRaw };
+      return { whId, source, url: u, thumbnail, width, height, ratio, category, purity, whCategory, tagsRaw, ratio_group: classifyRatioGroup(width, height) };
     }));
     for (const item of items) {
       if (!item) continue;
       try {
         const r = await env.DB.prepare(`
-          INSERT OR IGNORE INTO images (wh_id,source,url,thumbnail,width,height,ratio,category,purity,wh_category,tags_raw)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?)
+          INSERT OR IGNORE INTO images (wh_id,source,url,thumbnail,width,height,ratio,category,ratio_group,purity,wh_category,tags_raw)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
         `).bind(
           item.whId, item.source, item.url, item.thumbnail,
           item.width, item.height, item.ratio, item.category,
-          item.purity, item.whCategory, item.tagsRaw,
+          item.ratio_group, item.purity, item.whCategory, item.tagsRaw,
         ).run();
         if (r.meta.changes > 0) {
           const newId = r.meta.last_row_id;
@@ -436,6 +456,7 @@ async function handleRandom(request, env, ctx, params, url, cfg) {
   const purity = url.searchParams.get("purity");
   const album = url.searchParams.get("album");
   const tag = url.searchParams.get("tag");
+  const ratioGroup = url.searchParams.get("ratio_group");
   const doRedirect = url.searchParams.get("redirect") === "1";
   const useProxy = url.searchParams.get("proxy") !== "0";
 
@@ -494,6 +515,7 @@ async function handleRandom(request, env, ctx, params, url, cfg) {
     height: img.height,
     ratio: img.ratio,
     category: img.category,
+    ratio_group: img.ratio_group,
     purity: img.purity,
     tags,
     source: img.source,
@@ -1006,7 +1028,7 @@ function renderBrowse(){return\`
   </div>
 </div>
 \${state.loading?'<div class="loading">加载中...</div>':state.images.length===0?'<div class="empty">暂无图片</div>':''}
-<div class="grid">\${state.images.map(img=>'<div class="grid-item"><img src="/proxy?url='+encodeURIComponent(img.thumbnail||img.url)+'" loading="lazy" onerror="this.style.display=\\'none\\'" referrerpolicy="no-referrer"><button class="del-btn" onclick="doDeleteImage('+img.id+')">×</button><div class="badge">'+(img.category||'')+'</div><div class="info">'+((img.width||'?')+'×'+(img.height||'?')+' · '+(img.purity||'?'))+'<div class="id">#'+img.id+'</div></div></div>').join("")}
+<div class="grid">\${state.images.map(img=>'<div class="grid-item"><img src="/proxy?url='+encodeURIComponent(img.thumbnail||img.url)+'" loading="lazy" onerror="this.style.display=\\'none\\'" referrerpolicy="no-referrer"><button class="del-btn" onclick="doDeleteImage('+img.id+')">×</button><div class="badge">'+(img.category||'')+'</div><div class="info">'+((img.width||'?')+'×'+(img.height||'?')+' · '+(img.purity||'?'))+'<br><span style="font-size:10px;color:#64748b">'+(img.ratio_group||'')+' · #'+img.id+'</span></div></div>').join("")}
 </div>
 \${state.totalImages>state.perPage?'<div class="pagination">':''}
 \${state.totalImages>state.perPage?'<button onclick="loadImages('+(state.page-1)+')" '+(state.page<=1?'disabled':'')+'>← 上一页</button>':''}
