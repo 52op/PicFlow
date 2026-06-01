@@ -1051,20 +1051,66 @@ async function handleScanAlbumMeta(request, env, ctx, params, url, cfg) {
   if (!cfg.wallhavenApiKey) return json({ error: "API key not configured" }, 503);
   const albumId = params.id;
 
-  // 查出该图册中 wh_id 不为空但 width 为 null 的图片
   const missing = await env.DB.prepare(`
     SELECT i.id,i.wh_id FROM images i
     JOIN album_images ai ON ai.image_id=i.id
     WHERE ai.album_id=? AND i.wh_id IS NOT NULL AND i.width IS NULL
   `).bind(albumId).all();
   const whIds = (missing.results || []).map(r => r.wh_id).filter(Boolean);
-  if (whIds.length === 0) return json({ success: true, message: "没有需要补元的图片" });
-
   const uniqueIds = [...new Set(whIds)];
-  // 异步补，响应先返回
-  ctx.waitUntil(refreshMetadataBatch(uniqueIds, cfg.wallhavenApiKey, env));
+  if (uniqueIds.length === 0) return json({ success: true, message: "没有需要补元的图片" });
 
-  return json({ success: true, queued: uniqueIds.length, message: `已加入后台刷新队列: ${uniqueIds.length} 张` });
+  // 先处理 30 张（同步，用户可见结果），余量走 waitUntil 后台补
+  const MAX_INLINE = 30;
+  const inline = uniqueIds.slice(0, MAX_INLINE);
+  const background = uniqueIds.slice(MAX_INLINE);
+  const results = { total: uniqueIds.length, inline: 0, failed: 0, background: background.length };
+
+  for (const whId of inline) {
+    await new Promise(r => setTimeout(r, 1500));
+    try {
+      const meta = await fetchWhMetadata(whId, cfg.wallhavenApiKey);
+      if (!meta) { results.failed++; continue; }
+      const ratio = meta.dimension_x && meta.dimension_y
+        ? (meta.dimension_x / meta.dimension_y).toFixed(2) : null;
+      await env.DB.prepare(`
+        UPDATE images SET width=?,height=?,ratio=?,purity=?,
+          wh_category=?,thumbnail=COALESCE(?,thumbnail),tags_raw=?,ratio_group=?,
+          category=COALESCE(?,category)
+        WHERE wh_id=? AND width IS NULL
+      `).bind(
+        meta.dimension_x, meta.dimension_y, ratio,
+        meta.purity || "sfw", meta.category || null,
+        meta.thumbs?.small || null,
+        JSON.stringify((meta.tags || []).map(t => t.name)),
+        classifyRatioGroup(meta.dimension_x, meta.dimension_y),
+        classifyCategory(meta.dimension_x, meta.dimension_y),
+        whId,
+      ).run();
+      if (meta.tags && meta.tags.length > 0) {
+        const img = await env.DB.prepare("SELECT id FROM images WHERE wh_id=?").bind(whId).first();
+        if (img) {
+          const tagStmt = env.DB.prepare("INSERT OR IGNORE INTO image_tags (image_id,tag) VALUES (?,?)");
+          await env.DB.batch(meta.tags.map(t => tagStmt.bind(img.id, t.name)));
+        }
+      }
+      results.inline++;
+    } catch(e) {
+      results.failed++;
+    }
+  }
+
+  if (background.length > 0) {
+    ctx.waitUntil(refreshMetadataBatch(background, cfg.wallhavenApiKey, env));
+  }
+
+  let message;
+  if (results.background > 0) {
+    message = `已补元: ${results.inline} 张，失败: ${results.failed}，剩余 ${results.background} 后台刷新中`;
+  } else {
+    message = `已补元: ${results.inline} 张，失败: ${results.failed}`;
+  }
+  return json({ success: true, ...results, message });
 }
 
 // ── Admin: 同步 Wallhaven 收藏 ─────────────
@@ -1288,6 +1334,7 @@ hr{border:none;border-top:1px solid #334155;margin:16px 0}
 .modal-card .radio-group label{display:flex;align-items:center;gap:4px;cursor:pointer;margin:0;font-size:13px;color:#94a3b8}
 .modal-card .modal-img{margin-top:12px;max-height:120px;border-radius:6px}
 .modal-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:20px}
+.scan-status{padding:12px;background:#1e293b;border:1px solid #334155;border-radius:8px;margin-bottom:12px;color:#e2e8f0;font-size:14px}
 </style></head>
 <body>
 <div id="app"></div>
@@ -1559,10 +1606,22 @@ window.doDeleteAlbum=async function(id){
 };
 
 window.doScanAlbumMeta=async function(albumId){
-  toast("正在扫描缺失元数据...");
+  const el=document.createElement("div");
+  el.className="scan-status";
+  el.textContent="正在扫描缺失元数据 ...";
+  const list=document.querySelector(".album-list");
+  if(list&&list.parentNode)list.parentNode.insertBefore(el,list);
   const r=await apiPost("/admin/albums/"+albumId+"/scan-meta");
-  if(r.success)toast(r.message||"完成");
-  else toast(r.error||"扫描失败","error");
+  if(r.success){
+    if(r.inline===0&&r.background===0){el.textContent="没有需要补元的图片";el.style.borderColor="#64748b"}
+    else if(r.background>0){el.textContent="已补元: "+r.inline+" 张, 失败: "+r.failed+", 剩余 "+r.background+" 张后台刷新中; 稍后回到此页查看";el.style.borderColor="#f59e0b"}
+    else{el.textContent="已补元: "+r.inline+" 张, 失败: "+r.failed;el.style.borderColor="#22c55e"}
+    loadAlbums();
+  } else {
+    el.textContent="扫描失败: "+(r.error||"未知错误");
+    el.style.borderColor="#ef4444";
+  }
+  setTimeout(()=>{if(el.parentNode)el.remove()},12000);
 };
 
 window.doDeleteImage=async function(id){
