@@ -37,6 +37,8 @@ const routes = [
   { method: "GET",    pattern: /^\/admin\/images\/(?<id>\d+)$/,                handler: "handleGetImage" },
   { method: "PUT",    pattern: /^\/admin\/albums\/(?<id>\d+)$/,                handler: "handleUpdateAlbum" },
   { method: "POST",   pattern: /^\/admin\/albums\/(?<id>\d+)\/public$/,        handler: "handleToggleAlbumPublic" },
+  { method: "POST",   pattern: /^\/admin\/images\/fix-missing$/,               handler: "handleFixMissingMeta" },
+  { method: "GET",    pattern: /^\/admin\/images\/fix-missing\/status$/,       handler: "handleFixMissingMetaStatus" },
 ];
 
 function matchRoute(method, pathname) {
@@ -1324,6 +1326,73 @@ async function handleScanAlbumMetaStatus(request, env, ctx, params, url, cfg) {
   });
 }
 
+// ── Admin: 全局缺元补元 ──────────────────────
+
+async function handleFixMissingMeta(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  if (!cfg.wallhavenApiKey) return json({ error: "API key not configured" }, 503);
+
+  const missing = await env.DB.prepare(`
+    SELECT DISTINCT wh_id FROM images
+    WHERE wh_id IS NOT NULL
+      AND (width IS NULL OR ratio_group IS NULL OR ratio_group='unknown' OR category IS NULL OR category='')
+  `).all();
+  const uniqueIds = (missing.results || []).map(r => r.wh_id).filter(Boolean);
+  if (uniqueIds.length === 0) return json({ success: true, message: "没有需要补元的图片", total: 0 });
+
+  const taskKey = "task:fix_missing";
+  const initState = {
+    status: "running",
+    total: uniqueIds.length,
+    done: 0,
+    failed: 0,
+    hasPending: uniqueIds.length > SCAN_BATCH_SIZE,
+    pending: uniqueIds,
+    updatedAt: Date.now(),
+  };
+  await env.DB.prepare(
+    "INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES (?,?,datetime('now'))"
+  ).bind(taskKey, JSON.stringify(initState)).run();
+
+  ctx.waitUntil(processScanBatch(env, taskKey, cfg.wallhavenApiKey));
+
+  return json({ success: true, total: uniqueIds.length, batchSize: SCAN_BATCH_SIZE });
+}
+
+async function handleFixMissingMetaStatus(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+
+  const taskKey = "task:fix_missing";
+  const row = await env.DB.prepare("SELECT value FROM settings WHERE key=?").bind(taskKey).first();
+  if (!row) return json({ success: true, status: "no_task" });
+
+  const state = JSON.parse(row.value);
+  const elapsed = Date.now() - (state.updatedAt || 0);
+
+  if (state.status === "running" && state.hasPending && elapsed < SCAN_STALE_MS) {
+    if (!cfg.wallhavenApiKey) return json({ success: true, ...state, status: "error", error: "API key missing" });
+    state.hasPending = false;
+    state.updatedAt = Date.now();
+    await env.DB.prepare("UPDATE settings SET value=?,updated_at=datetime('now') WHERE key=?")
+      .bind(JSON.stringify(state), taskKey).run();
+    ctx.waitUntil(processScanBatch(env, taskKey, cfg.wallhavenApiKey));
+  }
+
+  if (state.status === "running" && elapsed > SCAN_STALE_MS) state.status = "stale";
+
+  return json({
+    success: true,
+    status: state.status,
+    total: state.total,
+    done: state.done,
+    failed: state.failed,
+    remaining: (state.pending || []).length,
+    updatedAt: state.updatedAt,
+  });
+}
+
 // ── Admin: 同步 Wallhaven 收藏 ─────────────
 
 async function handleSyncFavorites(request, env, ctx, params, url, cfg) {
@@ -1433,6 +1502,7 @@ export default {
         handleUpdateImage, handleUpdateAlbum, handleAdminLogin,
         handleAdminLogout, handleGetSettings, handleSaveSettings, handleSyncFavorites,
         handleRefreshImageMeta, handleScanAlbumMeta, handleScanAlbumMetaStatus,
+        handleFixMissingMeta, handleFixMissingMetaStatus,
         handlePublicGallery, handlePublicAlbum, handleToggleAlbumPublic,
       };
       const fn = handlers[match.handler];
@@ -1662,6 +1732,8 @@ async function loadImages(page){
   if(cat){const el=document.getElementById("browseCatFilter");if(el)el.value=cat}
   if(rg){const el=document.getElementById("browseRatioFilter");if(el)el.value=rg}
   if(mm){const el=document.getElementById("browseMissingMeta");if(el)el.checked=true}
+  const btn=document.getElementById("fixMissingBtn");
+  if(btn)btn.style.display=mm?"":"none";
   updateBrowseHash();
 }
 
@@ -1756,6 +1828,7 @@ function renderBrowse(){return\`
       缺元
     </label>
     <span style="color:#64748b;font-size:13px;margin-left:auto">共 \${state.totalImages} 张</span>
+    <button id="fixMissingBtn" class="btn btn-sm btn-primary" style="display:none" onclick="doFixMissingMeta()">补元</button>
   </div>
 </div>
 \${state.loading?'<div class="loading">加载中...</div>':state.images.length===0?'<div class="empty">暂无图片</div>':''}
@@ -2102,6 +2175,35 @@ window.doQuickRefreshMeta=async function(imgId){
   } else {
     toast(r.error||"刷新失败","error");
   }
+};
+window.doFixMissingMeta=async function(){
+  const btn=document.getElementById("fixMissingBtn");
+  if(!btn)return;
+  btn.disabled=true;btn.textContent="启动中...";
+  const r=await apiPost("/admin/images/fix-missing");
+  btn.disabled=false;btn.textContent="补元";
+  if(r.error)return toast(r.error,"error");
+  if(r.total===0)return toast("没有需要补元的图片");
+  toast("开始补元，共 "+r.total+" 张");
+  // 开始轮询
+  const poll=setInterval(async()=>{
+    const s=await api("GET","/admin/images/fix-missing/status");
+    if(s.status==="running"){
+      const bar=showScanBar('<span class="spin">\u27F3</span> 扫描中: '+s.done+"/"+s.total+(s.failed?", 失败 "+s.failed:"")+(s.remaining?" [剩余 "+s.remaining+" 张]":""));
+      btn.textContent="补元中...";
+    } else if(s.status==="done"||s.status==="stale"){
+      clearInterval(poll);
+      btn.textContent="补元";
+      const e=showScanBar("&#9989; 补元完成: "+s.done+"/"+s.total+(s.failed?", 失败 "+s.failed:""));
+      e.className="scan-status done";
+      setTimeout(()=>{if(e&&e.parentNode)e.remove()},30000);
+      loadImages(state.page);
+    } else if(s.status==="no_task"){
+      clearInterval(poll);
+      btn.textContent="补元";
+      toast("任务异常","error");
+    }
+  },2000);
 };
 
 window.doListCollections=async function(){
