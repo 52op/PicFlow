@@ -1,5 +1,4 @@
 const CACHE_MAX_AGE = 86400;
-const MAX_API_CONCURRENCY = 3;
 const ADMIN_PAGE_HTML = getAdminPageHTML();
 let dbInitialized = false;
 
@@ -21,6 +20,7 @@ const routes = [
   { method: "GET",    pattern: /^\/admin\/albums$/,                             handler: "handleListAlbums" },
   { method: "DELETE", pattern: /^\/admin\/albums\/(?<id>\d+)$/,                handler: "handleDeleteAlbum" },
   { method: "POST",   pattern: /^\/admin\/albums\/(?<id>\d+)\/images$/,        handler: "handleAddToAlbum" },
+  { method: "POST",   pattern: /^\/admin\/albums\/(?<id>\d+)\/scan-meta$/,     handler: "handleScanAlbumMeta" },
   { method: "DELETE", pattern: /^\/admin\/albums\/(?<id>\d+)\/images\/(?<imgId>\d+)$/, handler: "handleRemoveFromAlbum" },
   { method: "POST",   pattern: /^\/admin\/sync\/favorites$/,                    handler: "handleSyncFavorites" },
   { method: "POST",   pattern: /^\/admin\/login$/,                              handler: "handleAdminLogin" },
@@ -28,6 +28,7 @@ const routes = [
   { method: "GET",    pattern: /^\/admin\/settings$/,                           handler: "handleGetSettings" },
   { method: "POST",   pattern: /^\/admin\/settings$/,                           handler: "handleSaveSettings" },
   { method: "PATCH",  pattern: /^\/admin\/images\/(?<id>\d+)$/,                handler: "handleUpdateImage" },
+  { method: "POST",   pattern: /^\/admin\/images\/(?<id>\d+)\/refresh-meta$/,  handler: "handleRefreshImageMeta" },
   { method: "GET",    pattern: /^\/admin\/images\/(?<id>\d+)$/,                handler: "handleGetImage" },
   { method: "PUT",    pattern: /^\/admin\/albums\/(?<id>\d+)$/,                handler: "handleRenameAlbum" },
 ];
@@ -324,7 +325,7 @@ function mergeCookies(existing, setCookieHeaders) {
 async function processImageUrls(urls, apiKey, env, manualCategory, ctx) {
   const results = { total: urls.length, added: 0, skipped: 0, errors: [] };
 
-  // 预查哪些 URL 已存在（D1 meta.changes 不可靠）
+  // 预查哪些 URL 已存在
   const existingMap = new Map();
   for (let i = 0; i < urls.length; i += 99) {
     const batch = urls.slice(i, i + 99);
@@ -334,10 +335,26 @@ async function processImageUrls(urls, apiKey, env, manualCategory, ctx) {
     for (const row of r.results || []) existingMap.set(row.url, row.id);
   }
 
-  const pendingMeta = []; // whIds 需要异步补元数据
+  // 过滤掉已存在的，只处理新图片
+  const newUrls = urls.filter(u => !existingMap.has(u.trim()));
 
-  for (let i = 0; i < urls.length; i += MAX_API_CONCURRENCY) {
-    const chunk = urls.slice(i, i + MAX_API_CONCURRENCY);
+  if (newUrls.length === 0) {
+    results.skipped = urls.length;
+    return results;
+  }
+
+  const CONCURRENCY = 3;
+  const BATCH_DELAY = 4000; // 4s 间隔，3 并发 ≈ 0.75 req/s ≤ 45/min
+  const MAX_INLINE_MS = 20000; // 最多内联跑 20s，剩余 waitUntil
+  const startTime = Date.now();
+  let allItems = [];
+
+  // 第一阶段：构建 items（含元数据获取）
+  for (let i = 0; i < newUrls.length; i += CONCURRENCY) {
+    const elapsed = Date.now() - startTime;
+    const isInline = elapsed < MAX_INLINE_MS;
+    const chunk = newUrls.slice(i, i + CONCURRENCY);
+
     const items = await Promise.all(chunk.map(async (rawUrl) => {
       const u = rawUrl.trim();
       if (!u) return null;
@@ -355,9 +372,8 @@ async function processImageUrls(urls, apiKey, env, manualCategory, ctx) {
             purity = meta.purity || "sfw"; whCategory = meta.category;
             thumbnail = meta.thumbs?.small || thumbnail;
             tagsRaw = JSON.stringify((meta.tags || []).map(t => t.name));
-          } else if (!existingMap.has(u)) {
-            // 没取到元数据且是新增图片，稍后异步补
-            pendingMeta.push(whId);
+          } else {
+            // 没取到元数据，稍后异步补
           }
         }
       }
@@ -371,73 +387,84 @@ async function processImageUrls(urls, apiKey, env, manualCategory, ctx) {
       const ratio = width && height ? (width / height).toFixed(2) : null;
       return { whId, source, url: u, thumbnail, width, height, ratio, category, purity, whCategory, tagsRaw, ratio_group: classifyRatioGroup(width, height) };
     }));
-    for (const item of items) {
-      if (!item) continue;
-      try {
-        if (existingMap.has(item.url)) {
-          results.skipped++;
-        } else {
-          const r = await env.DB.prepare(`
-            INSERT INTO images (wh_id,source,url,thumbnail,width,height,ratio,category,ratio_group,purity,wh_category,tags_raw)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-          `).bind(
-            item.whId, item.source, item.url, item.thumbnail,
-            item.width, item.height, item.ratio, item.category,
-            item.ratio_group, item.purity, item.whCategory, item.tagsRaw,
-          ).run();
-          const newId = r.meta.last_row_id;
-          if (item.tagsRaw !== "[]") {
-            const tags = JSON.parse(item.tagsRaw);
-            if (tags.length > 0) {
-              const tagStmt = env.DB.prepare(
-                "INSERT OR IGNORE INTO image_tags (image_id,tag) VALUES (?,?)"
-              );
-              await env.DB.batch(tags.map(t => tagStmt.bind(newId, t)));
-            }
-          }
-          results.added++;
-        }
-      } catch (e) {
-        results.errors.push({ url: item.url, error: e.message });
-      }
+
+    allItems.push(...items.filter(Boolean));
+
+    // 内联阶段等待延迟；超时后转 waitUntil，不再等待
+    if (isInline && i + CONCURRENCY < newUrls.length) {
+      await new Promise(r => setTimeout(r, BATCH_DELAY));
     }
   }
 
-  // 异步补元数据（在响应返回后继续执行，最多 15 分钟）
-  if (pendingMeta.length > 0 && ctx) {
-    const uniqueIds = [...new Set(pendingMeta)];
-    ctx.waitUntil((async () => {
-      for (const whId of uniqueIds) {
-        await new Promise(r => setTimeout(r, 1500)); // 尊重 45/min 限速
-        const meta = await fetchWhMetadata(whId, apiKey);
-        if (!meta) continue;
-        const ratio = meta.dimension_x && meta.dimension_y
-          ? (meta.dimension_x / meta.dimension_y).toFixed(2) : null;
-        await env.DB.prepare(`
-          UPDATE images SET width=?,height=?,ratio=?,purity=?,
-            wh_category=?,thumbnail=COALESCE(?,thumbnail),tags_raw=?,ratio_group=?
-          WHERE wh_id=? AND width IS NULL
-        `).bind(
-          meta.dimension_x, meta.dimension_y, ratio,
-          meta.purity || "sfw", meta.category || null,
-          meta.thumbs?.small || null,
-          JSON.stringify((meta.tags || []).map(t => t.name)),
-          classifyRatioGroup(meta.dimension_x, meta.dimension_y),
-          whId,
-        ).run();
-        // 补标签
-        if (meta.tags && meta.tags.length > 0) {
-          const img = await env.DB.prepare("SELECT id FROM images WHERE wh_id=?").bind(whId).first();
-          if (img) {
+  // 第二阶段：写入数据库
+  for (const item of allItems) {
+    try {
+      const r = await env.DB.prepare(`
+        INSERT INTO images (wh_id,source,url,thumbnail,width,height,ratio,category,ratio_group,purity,wh_category,tags_raw)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+      `).bind(
+        item.whId, item.source, item.url, item.thumbnail,
+        item.width, item.height, item.ratio, item.category,
+        item.ratio_group, item.purity, item.whCategory, item.tagsRaw,
+      ).run();
+      results.added++;
+      const newId = r.meta.last_row_id;
+      if (item.tagsRaw !== "[]" && item.tagsRaw !== undefined) {
+        try {
+          const tags = JSON.parse(item.tagsRaw);
+          if (tags.length > 0) {
             const tagStmt = env.DB.prepare("INSERT OR IGNORE INTO image_tags (image_id,tag) VALUES (?,?)");
-            await env.DB.batch(meta.tags.map(t => tagStmt.bind(img.id, t.name)));
+            await env.DB.batch(tags.map(t => tagStmt.bind(newId, t)));
           }
-        }
+        } catch {}
       }
-    })());
+    } catch (e) {
+      results.errors.push({ url: item.url, error: e.message });
+    }
+  }
+
+  // 第三阶段：内联处理完后，若还有批次的元数据没取到需要补的，走 waitUntil
+  // 从 allItems 中找 whId 不为空且 width 为 null 的
+  const pendingWhIds = [...new Set(
+    allItems.filter(i => i.whId && !i.width && apiKey).map(i => i.whId)
+  )];
+
+  if (pendingWhIds.length > 0 && ctx) {
+    ctx.waitUntil(refreshMetadataBatch(pendingWhIds, apiKey, env));
   }
 
   return results;
+}
+
+async function refreshMetadataBatch(whIds, apiKey, env) {
+  for (const whId of whIds) {
+    await new Promise(r => setTimeout(r, 1500));
+    const meta = await fetchWhMetadata(whId, apiKey);
+    if (!meta) continue;
+    const ratio = meta.dimension_x && meta.dimension_y
+      ? (meta.dimension_x / meta.dimension_y).toFixed(2) : null;
+    await env.DB.prepare(`
+      UPDATE images SET width=?,height=?,ratio=?,purity=?,
+        wh_category=?,thumbnail=COALESCE(?,thumbnail),tags_raw=?,ratio_group=?,
+        category=COALESCE(?,category)
+      WHERE wh_id=? AND width IS NULL
+    `).bind(
+      meta.dimension_x, meta.dimension_y, ratio,
+      meta.purity || "sfw", meta.category || null,
+      meta.thumbs?.small || null,
+      JSON.stringify((meta.tags || []).map(t => t.name)),
+      classifyRatioGroup(meta.dimension_x, meta.dimension_y),
+      classifyCategory(meta.dimension_x, meta.dimension_y),
+      whId,
+    ).run();
+    if (meta.tags && meta.tags.length > 0) {
+      const img = await env.DB.prepare("SELECT id FROM images WHERE wh_id=?").bind(whId).first();
+      if (img) {
+        const tagStmt = env.DB.prepare("INSERT OR IGNORE INTO image_tags (image_id,tag) VALUES (?,?)");
+        await env.DB.batch(meta.tags.map(t => tagStmt.bind(img.id, t.name)));
+      }
+    }
+  }
 }
 
 // ─── 路由处理函数 ─────────────────────────
@@ -933,6 +960,42 @@ async function handleGetImage(request, env, ctx, params, url, cfg) {
   return json(img);
 }
 
+async function handleRefreshImageMeta(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  if (!cfg.wallhavenApiKey) return json({ error: "API key not configured" }, 503);
+  const img = await env.DB.prepare("SELECT * FROM images WHERE id=?").bind(params.id).first();
+  if (!img) return json({ error: "Not found" }, 404);
+  if (!img.wh_id) return json({ error: "Image has no wh_id, cannot refresh metadata" }, 400);
+
+  const meta = await fetchWhMetadata(img.wh_id, cfg.wallhavenApiKey);
+  if (!meta) return json({ error: "Failed to fetch metadata from Wallhaven" }, 502);
+
+  const ratio = meta.dimension_x && meta.dimension_y
+    ? (meta.dimension_x / meta.dimension_y).toFixed(2) : null;
+  await env.DB.prepare(`
+    UPDATE images SET width=?,height=?,ratio=?,purity=?,wh_category=?,
+      thumbnail=COALESCE(?,thumbnail),tags_raw=?,ratio_group=?
+    WHERE id=?
+  `).bind(
+    meta.dimension_x, meta.dimension_y, ratio,
+    meta.purity || "sfw", meta.category || null,
+    meta.thumbs?.small || null,
+    JSON.stringify((meta.tags || []).map(t => t.name)),
+    classifyRatioGroup(meta.dimension_x, meta.dimension_y),
+    img.id,
+  ).run();
+
+  // 补标签
+  if (meta.tags && meta.tags.length > 0) {
+    const tagStmt = env.DB.prepare("INSERT OR IGNORE INTO image_tags (image_id,tag) VALUES (?,?)");
+    await env.DB.batch(meta.tags.map(t => tagStmt.bind(img.id, t.name)));
+  }
+
+  return json({ success: true, width: meta.dimension_x, height: meta.dimension_y,
+    purity: meta.purity, tags: (meta.tags||[]).map(t=>t.name) });
+}
+
 // ── Admin: 修改图片信息 ─────────────────────
 
 async function handleUpdateImage(request, env, ctx, params, url, cfg) {
@@ -980,6 +1043,28 @@ async function handleRenameAlbum(request, env, ctx, params, url, cfg) {
   await env.DB.prepare("UPDATE albums SET name=?,updated_at=datetime('now') WHERE id=?")
     .bind(body.name.trim(), params.id).run();
   return json({ success: true });
+}
+
+async function handleScanAlbumMeta(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  if (!cfg.wallhavenApiKey) return json({ error: "API key not configured" }, 503);
+  const albumId = params.id;
+
+  // 查出该图册中 wh_id 不为空但 width 为 null 的图片
+  const missing = await env.DB.prepare(`
+    SELECT i.id,i.wh_id FROM images i
+    JOIN album_images ai ON ai.image_id=i.id
+    WHERE ai.album_id=? AND i.wh_id IS NOT NULL AND i.width IS NULL
+  `).bind(albumId).all();
+  const whIds = (missing.results || []).map(r => r.wh_id).filter(Boolean);
+  if (whIds.length === 0) return json({ success: true, message: "没有需要补元的图片" });
+
+  const uniqueIds = [...new Set(whIds)];
+  // 异步补，响应先返回
+  ctx.waitUntil(refreshMetadataBatch(uniqueIds, cfg.wallhavenApiKey, env));
+
+  return json({ success: true, queued: uniqueIds.length, message: `已加入后台刷新队列: ${uniqueIds.length} 张` });
 }
 
 // ── Admin: 同步 Wallhaven 收藏 ─────────────
@@ -1090,6 +1175,7 @@ export default {
         handleAddToAlbum, handleRemoveFromAlbum, handleGetImage,
         handleUpdateImage, handleRenameAlbum, handleAdminLogin,
         handleAdminLogout, handleGetSettings, handleSaveSettings, handleSyncFavorites,
+        handleRefreshImageMeta, handleScanAlbumMeta,
       };
       const fn = handlers[match.handler];
       if (!fn) return json({ error: "Handler not found" }, 500);
@@ -1142,6 +1228,7 @@ textarea{width:100%;min-height:180px;padding:12px;border:1px solid #334155;borde
 .ml-4{margin-left:4px}
 .url-row{display:flex;gap:8px;margin:4px 0 8px}
 .url-inp{flex:1;padding:8px 10px;background:#1e293b;border:1px solid #334155;border-radius:6px;color:#e2e8f0;font-size:12px}
+.page-jump{width:40px;text-align:center;background:transparent;border:none;border-bottom:1px solid #64748b;color:#e2e8f0;font-size:13px;margin:0 2px;outline:none}
 .flex{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px}
 .grid-item{background:#0f172a;border-radius:8px;overflow:hidden;position:relative}
@@ -1173,6 +1260,9 @@ hr{border:none;border-top:1px solid #334155;margin:16px 0}
 .loading{text-align:center;padding:40px;color:#64748b}
 .edit-btn{position:absolute;bottom:4px;right:4px;background:rgba(59,130,246,.8);color:#fff;border:none;border-radius:4px;width:24px;height:24px;cursor:pointer;font-size:12px;line-height:24px;text-align:center;opacity:0;transition:.15s;z-index:2}
 .grid-item:hover .edit-btn{opacity:1}
+.meta-btn{position:absolute;bottom:4px;right:32px;background:rgba(16,185,129,.8);color:#fff;border:none;border-radius:4px;width:24px;height:24px;cursor:pointer;font-size:10px;line-height:24px;text-align:center;opacity:0;transition:.15s;z-index:2}
+.grid-item:hover .meta-btn{opacity:1}
+.meta-btn[disabled]{opacity:.3;cursor:not-allowed}
 .grid-item{cursor:pointer}
 .filter-bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
 .filter-bar select{min-width:120px}
@@ -1338,7 +1428,7 @@ function renderAlbums(){return\`
   <h3>图册列表</h3>
   \${state.albums.length===0?'<div class="empty">暂无图册</div>':''}
   <div class="album-list">
-    \${state.albums.map(a=>'<div class="album-item"><div style="cursor:pointer;flex:1" onclick="switchTab(\\'browse\\','+a.id+')"><div class="name">'+a.name+'</div><div class="count">'+a.image_count+' 张</div></div><div class="actions"><button class="btn btn-sm outline" onclick="event.stopPropagation();doShowAlbumUrl('+a.id+',\\''+a.name.replace(/'/g,"\\'")+'\\')">🔗</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doRenameAlbum('+a.id+')">✏️</button><button class="btn btn-sm btn-danger" onclick="event.stopPropagation();doDeleteAlbum('+a.id+')">删除</button></div></div>').join("")}
+    \${state.albums.map(a=>'<div class="album-item"><div style="cursor:pointer;flex:1" onclick="switchTab(\\'browse\\','+a.id+')"><div class="name">'+a.name+'</div><div class="count">'+a.image_count+' 张</div></div><div class="actions"><button class="btn btn-sm outline" onclick="event.stopPropagation();doShowAlbumUrl('+a.id+',\\''+a.name.replace(/'/g,"\\'")+'\\')">🔗</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doScanAlbumMeta('+a.id+')">📡</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doRenameAlbum('+a.id+')">✏️</button><button class="btn btn-sm btn-danger" onclick="event.stopPropagation();doDeleteAlbum('+a.id+')">删除</button></div></div>').join("")}
   </div>
 </div>\`;}
 
@@ -1368,11 +1458,11 @@ function renderBrowse(){return\`
   </div>
 </div>
 \${state.loading?'<div class="loading">加载中...</div>':state.images.length===0?'<div class="empty">暂无图片</div>':''}
-<div class="grid">\${state.images.map((img,i)=>'<div class="grid-item"><img src="/proxy?url='+encodeURIComponent(img.thumbnail||img.url)+'" loading="lazy" onclick="openLightbox('+i+')" onerror="this.style.display=\\'none\\'" referrerpolicy="no-referrer"><button class="del-btn" onclick="event.stopPropagation();doDeleteImage('+img.id+')">×</button><button class="edit-btn" onclick="event.stopPropagation();openEditModal('+img.id+')">✎</button><div class="badge">'+(img.category||'')+'</div><div class="info">'+((img.width||'?')+'×'+(img.height||'?')+' · '+(img.purity||'?'))+'<br><span style="font-size:10px;color:#64748b">'+(img.ratio_group||'')+' · #'+img.id+'</span></div></div>').join("")}
+<div class="grid">\${state.images.map((img,i)=>'<div class="grid-item"><img src="/proxy?url='+encodeURIComponent(img.thumbnail||img.url)+'" loading="lazy" onclick="openLightbox('+i+')" onerror="this.style.display=\\'none\\'" referrerpolicy="no-referrer"><button class="del-btn" onclick="event.stopPropagation();doDeleteImage('+img.id+')">×</button><button class="edit-btn" onclick="event.stopPropagation();openEditModal('+img.id+')">✎</button><button class="meta-btn" onclick="event.stopPropagation();doQuickRefreshMeta('+img.id+')"\${img.wh_id?'':' disabled title="非 Wallhaven"'}>\`+String.fromCharCode(8635)+\`</button><div class="badge">'+(img.category||'')+'</div><div class="info">'+((img.width||'?')+'×'+(img.height||'?')+' · '+(img.purity||'?'))+'<br><span style="font-size:10px;color:#64748b">'+(img.ratio_group||'')+' · #'+img.id+'</span></div></div>').join("")}
 </div>
 \${state.totalImages>state.perPage?'<div class="pagination">':''}
 \${state.totalImages>state.perPage?'<button onclick="loadImages('+(state.page-1)+')" '+(state.page<=1?'disabled':'')+'>← 上一页</button>':''}
-\${state.totalImages>state.perPage?'<span class="info">第 '+state.page+'/'+Math.ceil(state.totalImages/state.perPage)+' 页</span>':''}
+\${state.totalImages>state.perPage?'<span class="info">第<input class="page-jump" id="pageJump" value="'+state.page+'" onchange="jumpPage(this)" onfocus="this.select()" size="3">/'+Math.ceil(state.totalImages/state.perPage)+' 页</span>':''}
 \${state.totalImages>state.perPage?'<button onclick="loadImages('+(state.page+1)+')" '+(state.page>=Math.ceil(state.totalImages/state.perPage)?'disabled':'')+'>下一页 →</button>':''}
 \${state.totalImages>state.perPage?'</div>':''}\`;}
 
@@ -1466,6 +1556,13 @@ window.doDeleteAlbum=async function(id){
   await apiDel("/admin/albums/"+id);
   toast("已删除");
   loadAlbums().then(render);
+};
+
+window.doScanAlbumMeta=async function(albumId){
+  toast("正在扫描缺失元数据...");
+  const r=await apiPost("/admin/albums/"+albumId+"/scan-meta");
+  if(r.success)toast(r.message||"完成");
+  else toast(r.error||"扫描失败","error");
 };
 
 window.doDeleteImage=async function(id){
@@ -1588,6 +1685,29 @@ window.saveEditModal=async function(){
   else toast(r.error,"error");
 };
 
+window.doRefreshMeta=async function(){
+  const a=window._editImg;
+  if(!a||!a.wh_id)return toast("无 wh_id，无法刷新","error");
+  const r=await apiPost("/admin/images/"+a.id+"/refresh-meta");
+  if(r.success){
+    toast("已刷新: "+r.width+"×"+r.height+" · "+r.purity);
+    closeEditModal();
+    openEditModal(a.id);
+  } else {
+    toast(r.error||"刷新失败","error");
+  }
+};
+
+window.doQuickRefreshMeta=async function(imgId){
+  const r=await apiPost("/admin/images/"+imgId+"/refresh-meta");
+  if(r.success){
+    toast("已刷新: "+r.width+"×"+r.height);
+    loadImages(state.page);
+  } else {
+    toast(r.error||"刷新失败","error");
+  }
+};
+
 window.doListCollections=async function(){
   const div=document.getElementById("syncCollectionsList");
   div.innerHTML='<div class="loading">加载中...</div>';
@@ -1635,6 +1755,13 @@ window.doSyncAll=async function(collId){
   info.innerHTML='<div class="sync-info">同步完成: '+lastPage+' 页 | 新增: '+addedTotal+' | 跳过: '+skippedTotal+'</div>';
   toast('同步完成，共新增 '+addedTotal+' 张');
   loadAlbums();
+};
+
+window.jumpPage=function(el){
+  const v=parseInt(el.value);
+  const max=Math.ceil(state.totalImages/state.perPage);
+  if(v>0&&v<=max&&v!==state.page)loadImages(v);
+  else el.value=state.page;
 };
 
 // ─── 设置管理 ───
