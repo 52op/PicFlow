@@ -1596,7 +1596,8 @@ hr{border:none;border-top:1px solid #334155;margin:16px 0}
 .filter-bar select{min-width:120px}
 /* lightbox */
 .lb-overlay{position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.92);z-index:1000;display:flex;align-items:center;justify-content:center;user-select:none}
-.lb-img{max-width:90vw;max-height:85vh;object-fit:contain;transition:transform .2s;cursor:grab}
+.lb-img{max-width:100vw;max-height:100vh;object-fit:contain;transition:transform .2s;cursor:grab;touch-action:none}
+.lb-img.dragging{cursor:grabbing;transition:none}
 .lb-nav{position:absolute;top:0;bottom:0;width:80px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:40px;cursor:pointer;background:transparent;border:none;transition:.15s;z-index:2}
 .lb-nav:hover{background:rgba(255,255,255,.08)}
 .lb-nav.prev{left:0}
@@ -1679,7 +1680,8 @@ window.doLogout=async function(){
 
 // ─── App ───
 const state={tab:"add",albums:[],images:[],totalImages:0,page:1,perPage:24,loading:false,syncCollections:[],catRadio:"auto",currentScanAlbum:0,scanPoll:null};
-const lb={open:false,images:[],index:0,zoom:1,rot:0}; // lightbox state
+const lb={open:false,images:[],index:0,zoom:1,rot:0,dx:0,dy:0,dlx:0,dly:0}; // lightbox state
+let _lbDragging=false,_lbStartX=0,_lbStartY=0;
 
 const app=document.getElementById("app");
 
@@ -2059,10 +2061,10 @@ window.openLightbox=function(idx){
 window.closeLightbox=function(){lb.open=false;const el=document.getElementById("lb");if(el)el.remove()};
 window.lbPrev=function(){if(lb.index>0){lb.index--;lb.zoom=1;lb.rot=0;updateLightbox()}};
 window.lbNext=function(){if(lb.index<lb.images.length-1){lb.index++;lb.zoom=1;lb.rot=0;updateLightbox()}};
-window.lbZoomIn=function(){lb.zoom=Math.min(5,lb.zoom+0.25);updateLightbox()};
-window.lbZoomOut=function(){lb.zoom=Math.max(0.25,lb.zoom-0.25);updateLightbox()};
+window.lbZoomIn=function(){lb.zoom=Math.min(5,lb.zoom+0.25);lb.dx=0;lb.dy=0;updateLightbox()};
+window.lbZoomOut=function(){lb.zoom=Math.max(0.25,lb.zoom-0.25);lb.dx=0;lb.dy=0;updateLightbox()};
 window.lbRotate=function(){lb.rot=(lb.rot+90)%360;updateLightbox()};
-window.lbReset=function(){lb.zoom=1;lb.rot=0;updateLightbox()};
+window.lbReset=function(){lb.zoom=1;lb.rot=0;lb.dx=0;lb.dy=0;updateLightbox()};
 
 function renderLightbox(){
   let el=document.getElementById("lb");
@@ -2081,17 +2083,26 @@ function updateLightbox(){
   <button class="lb-close" onclick="closeLightbox()">×</button>
   \${lb.index>0?'<button class="lb-nav prev" onclick="lbPrev()">‹</button>':''}
   \${lb.index<lb.images.length-1?'<button class="lb-nav next" onclick="lbNext()">›</button>':''}
-  <img class="lb-img" src="\${src}" style="transform:scale(\${lb.zoom}) rotate(\${lb.rot}deg)">
+  <img class="lb-img" id="lbImg" src="\${src}" style="transform:translate(\${lb.dx}px,\${lb.dy}px) scale(\${lb.zoom}) rotate(\${lb.rot}deg)">
   <div class="lb-controls">
     <button onclick="lbZoomOut()">🔍−</button>
     <span style="color:#94a3b8;font-size:12px">\${Math.round(lb.zoom*100)}%</span>
     <button onclick="lbZoomIn()">🔍+</button>
     <button onclick="lbRotate()">↻</button>
     <button onclick="lbReset()">⟲</button>
-    <span class="lb-counter">\${lb.index+1}/\${lb.images.length}</span>
+    <span class="lb-counter">\${lb.index+1}/\${lb.images.length} \${img.width?'| '+img.width+'\u00d7'+img.height:''}</span>
   </div>
 </div>\`;
+  const lbImg=document.getElementById("lbImg");
+  if(lbImg){
+    lbImg.addEventListener("mousedown",function(e){_lbDragging=true;_lbStartX=e.clientX-lb.dx;_lbStartY=e.clientY-lb.dy;this.classList.add("dragging");e.preventDefault()});
+    lbImg.addEventListener("touchstart",function(e){if(e.touches.length===1){_lbDragging=true;_lbStartX=e.touches[0].clientX-lb.dx;_lbStartY=e.touches[0].clientY-lb.dy;this.classList.add("dragging")}},{passive:true});
+  }
 }
+document.addEventListener("mousemove",function(e){if(!_lbDragging)return;lb.dx=e.clientX-_lbStartX;lb.dy=e.clientY-_lbStartY;const img=document.getElementById("lbImg");if(img)img.style.transform="translate("+lb.dx+"px,"+lb.dy+"px) scale("+lb.zoom+") rotate("+lb.rot+"deg)"});
+document.addEventListener("mouseup",function(){if(_lbDragging){_lbDragging=false;const img=document.getElementById("lbImg");if(img)img.classList.remove("dragging")}});
+document.addEventListener("touchmove",function(e){if(!_lbDragging||e.touches.length!==1)return;lb.dx=e.touches[0].clientX-_lbStartX;lb.dy=e.touches[0].clientY-_lbStartY;const img=document.getElementById("lbImg");if(img)img.style.transform="translate("+lb.dx+"px,"+lb.dy+"px) scale("+lb.zoom+") rotate("+lb.rot+"deg)"},{passive:true});
+document.addEventListener("touchend",function(){if(_lbDragging){_lbDragging=false;const img=document.getElementById("lbImg");if(img)img.classList.remove("dragging")}});
 
 // ─── 图片编辑模态框 ───
 window.openEditModal=async function(imgId){
@@ -2320,6 +2331,8 @@ document.addEventListener("keydown",function(e){
   if(e.key==="ArrowRight")lbNext();
   if(e.key==="+"||e.key==="=")lbZoomIn();
   if(e.key==="-")lbZoomOut();
+  if(e.key==="r"||e.key==="R")lbRotate();
+  if(e.key==="0")lbReset();
 });
 <\/script>
 </body>
