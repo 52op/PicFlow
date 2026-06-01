@@ -1521,6 +1521,31 @@ const lb={open:false,images:[],index:0,zoom:1,rot:0}; // lightbox state
 
 const app=document.getElementById("app");
 
+// ─── URL Hash State ───
+function applyHash(){
+  const h=location.hash.slice(1);
+  if(!h){state.tab="add";render();return}
+  const parts=h.split("|");
+  const tab=parts[0];const o={tab};
+  for(let i=1;i<parts.length;i++){const kv=parts[i].split("=");if(kv[0]==="p")o.page=parseInt(kv[1],10)||1;else if(kv[0]==="a")o.albumId=kv[1];else if(kv[0]==="c")o.cat=kv[1];else if(kv[0]==="r")o.rg=kv[1]}
+  state.tab=o.tab;render();
+  if(o.tab==="browse"){
+    if(o.albumId){const e=document.getElementById("browseAlbumFilter");if(e)e.value=o.albumId}
+    if(o.cat){const e=document.getElementById("browseCatFilter");if(e)e.value=o.cat}
+    if(o.rg){const e=document.getElementById("browseRatioFilter");if(e)e.value=o.rg}
+    loadImages(o.page||1)
+  }else if(o.tab==="albums"){loadAlbums().then(render);if(state.currentScanAlbum)scanResumePoll(state.currentScanAlbum)}
+  else if(o.tab==="settings")loadSettings()
+}
+function updateBrowseHash(){
+  const albumId=document.getElementById("browseAlbumFilter")?.value||"";
+  const cat=document.getElementById("browseCatFilter")?.value||"";
+  const rg=document.getElementById("browseRatioFilter")?.value||"";
+  const page=state.page||1;let h="browse";
+  if(page>1)h+="|p="+page;if(albumId)h+="|a="+albumId;if(cat)h+="|c="+cat;if(rg)h+="|r="+rg;
+  history.replaceState(null,"","#"+h)
+}
+
 async function loadAlbums(){
   const r=await api("GET","/admin/albums");
   if(r.albums)state.albums=r.albums;
@@ -1542,6 +1567,7 @@ async function loadImages(page){
   if(albumId){const el=document.getElementById("browseAlbumFilter");if(el)el.value=albumId}
   if(cat){const el=document.getElementById("browseCatFilter");if(el)el.value=cat}
   if(rg){const el=document.getElementById("browseRatioFilter");if(el)el.value=rg}
+  updateBrowseHash();
 }
 
 function render(){
@@ -1711,7 +1737,14 @@ function startScanPolling(albumId){
     }catch(e){}
   },2000);
 }
-window.switchTab=function(t,albumId){state.tab=t;render();if(t==="browse"){if(albumId){const s=document.getElementById("browseAlbumFilter");if(s)s.value=albumId}loadImages(1)}if(t==="albums"){loadAlbums().then(render);if(state.currentScanAlbum)scanResumePoll(state.currentScanAlbum)}if(t==="settings")loadSettings()};
+window.switchTab=function(t,albumId){
+  let h=t;if(albumId)h+="|a="+albumId;
+  history.replaceState(null,"","#"+h);
+  state.tab=t;render();
+  if(t==="browse"){if(albumId){const s=document.getElementById("browseAlbumFilter");if(s)s.value=albumId}loadImages(1)}
+  if(t==="albums"){loadAlbums().then(render);if(state.currentScanAlbum)scanResumePoll(state.currentScanAlbum)}
+  if(t==="settings")loadSettings()
+};
 
 window.doShowAlbumUrl=function(id,name){
   const base=location.origin;
@@ -2016,12 +2049,8 @@ window.doSaveSettings=async function(){
 };
 
 // ─── Init ───
-(async function init(){
-  await loadAlbums();
-  render();
-  if(state.albums.length===0)state.tab="add";
-  render();
-})();
+(async function init(){ await loadAlbums(); applyHash(); })();
+window.onhashchange=applyHash;
 
 // keyboard shortcuts for lightbox
 document.addEventListener("keydown",function(e){
