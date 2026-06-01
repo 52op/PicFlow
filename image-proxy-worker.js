@@ -23,6 +23,7 @@ const routes = [
   { method: "POST",   pattern: /^\/admin\/albums\/(?<id>\d+)\/images$/,        handler: "handleAddToAlbum" },
   { method: "DELETE", pattern: /^\/admin\/albums\/(?<id>\d+)\/images\/(?<imgId>\d+)$/, handler: "handleRemoveFromAlbum" },
   { method: "POST",   pattern: /^\/admin\/sync\/favorites$/,                    handler: "handleSyncFavorites" },
+  { method: "POST",   pattern: /^\/admin\/login$/,                              handler: "handleAdminLogin" },
   { method: "PATCH",  pattern: /^\/admin\/images\/(?<id>\d+)$/,                handler: "handleUpdateImage" },
   { method: "GET",    pattern: /^\/admin\/images\/(?<id>\d+)$/,                handler: "handleGetImage" },
   { method: "PUT",    pattern: /^\/admin\/albums\/(?<id>\d+)$/,                handler: "handleRenameAlbum" },
@@ -176,8 +177,13 @@ function handleCors(request, cfg) {
   });
 }
 
-function checkSecret(url, cfg) {
+function checkSecret(url, cfg, request) {
   if (!cfg.adminSecret) return false;
+  if (request) {
+    const cookie = request.headers.get("Cookie") || "";
+    const m = cookie.match(/\badmin_token=([^;]+)/);
+    if (m && m[1] === cfg.adminSecret) return true;
+  }
   return url.searchParams.get("secret") === cfg.adminSecret;
 }
 
@@ -541,7 +547,7 @@ async function handlePublicAlbums(request, env, ctx, params, url, cfg) {
 
 async function handleSetCookie(request, env, ctx, params, url, cfg) {
   if (!cfg.adminSecret) return json({ error: "ADMIN_SECRET not configured" }, 503);
-  if (url.searchParams.get("secret") !== cfg.adminSecret) return json({ error: "Invalid secret" }, 401);
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.KV) return json({ error: "KV not configured" }, 503);
   const cookie = url.searchParams.get("cookie");
   if (!cookie) return json({ error: 'Missing "cookie" parameter' }, 400);
@@ -553,23 +559,38 @@ async function handleSetCookie(request, env, ctx, params, url, cfg) {
 
 async function handleCookieStatus(request, env, ctx, params, url, cfg) {
   if (!cfg.adminSecret) return json({ error: "ADMIN_SECRET not configured" }, 503);
-  if (url.searchParams.get("secret") !== cfg.adminSecret) return json({ error: "Invalid secret" }, 401);
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.KV) return json({ error: "KV not configured" }, 503);
   const cookie = await getCookie(env);
   return json({ has_cookie: !!cookie, preview: cookie ? cookie.slice(0, 20) + "..." : null });
 }
 
+// ── Admin: 登录（Cookie 认证）────────────
+
+async function handleAdminLogin(request, env, ctx, params, url, cfg) {
+  if (!cfg.adminSecret) return json({ error: "ADMIN_SECRET not configured" }, 503);
+  let body;
+  try { body = await request.json(); }
+  catch { return json({ error: "Invalid JSON" }, 400); }
+  if (body.secret !== cfg.adminSecret) return json({ error: "Invalid secret" }, 401);
+  const cookie = `admin_token=${cfg.adminSecret}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=86400`;
+  return new Response(JSON.stringify({ success: true }), {
+    status: 200,
+    headers: { "Content-Type": "application/json", "Set-Cookie": cookie },
+  });
+}
+
 // ── Admin: 管理页面 HTML ──────────────────
 
 async function handleAdminPage(request, env, ctx, params, url, cfg) {
-  if (!checkSecret(url, cfg)) return html(ADMIN_PAGE_HTML.replace("{{SECRET_OK}}", "false"), 200);
+  if (!checkSecret(url, cfg, request)) return html(ADMIN_PAGE_HTML.replace("{{SECRET_OK}}", "false"), 200);
   return html(ADMIN_PAGE_HTML.replace("{{SECRET_OK}}", "true"), 200);
 }
 
 // ── Admin: 批量添加图片 ───────────────────
 
 async function handleAddImages(request, env, ctx, params, url, cfg) {
-  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.DB) return json({ error: "DB not configured" }, 503);
   let text;
   try { text = await request.text(); }
@@ -612,7 +633,7 @@ async function handleAddImages(request, env, ctx, params, url, cfg) {
 // ── Admin: 删除图片 ──────────────────────
 
 async function handleDeleteImage(request, env, ctx, params, url, cfg) {
-  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.DB) return json({ error: "DB not configured" }, 503);
   const id = params.id;
   await env.DB.prepare("DELETE FROM images WHERE id=?").bind(id).run();
@@ -622,7 +643,7 @@ async function handleDeleteImage(request, env, ctx, params, url, cfg) {
 // ── Admin: 列出图片 ──────────────────────
 
 async function handleListImages(request, env, ctx, params, url, cfg) {
-  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.DB) return json({ error: "DB not configured" }, 503);
   const page = parseInt(url.searchParams.get("page") || "1", 10);
   const perPage = Math.min(parseInt(url.searchParams.get("per_page") || "24", 10), 100);
@@ -660,7 +681,7 @@ async function handleListImages(request, env, ctx, params, url, cfg) {
 // ── Admin: 创建图册 ──────────────────────
 
 async function handleCreateAlbum(request, env, ctx, params, url, cfg) {
-  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.DB) return json({ error: "DB not configured" }, 503);
   let body;
   try { body = await request.json(); }
@@ -679,7 +700,7 @@ async function handleCreateAlbum(request, env, ctx, params, url, cfg) {
 // ── Admin: 列出图册 ──────────────────────
 
 async function handleListAlbums(request, env, ctx, params, url, cfg) {
-  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.DB) return json({ error: "DB not configured" }, 503);
   const r = await env.DB.prepare(`
     SELECT a.*, (SELECT COUNT(*) FROM album_images WHERE album_id=a.id) AS image_count
@@ -691,7 +712,7 @@ async function handleListAlbums(request, env, ctx, params, url, cfg) {
 // ── Admin: 删除图册 ──────────────────────
 
 async function handleDeleteAlbum(request, env, ctx, params, url, cfg) {
-  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.DB) return json({ error: "DB not configured" }, 503);
   await env.DB.prepare("DELETE FROM albums WHERE id=?").bind(params.id).run();
   return json({ success: true });
@@ -700,7 +721,7 @@ async function handleDeleteAlbum(request, env, ctx, params, url, cfg) {
 // ── Admin: 向图册添加图片 ─────────────────
 
 async function handleAddToAlbum(request, env, ctx, params, url, cfg) {
-  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.DB) return json({ error: "DB not configured" }, 503);
   let body;
   try { body = await request.json(); }
@@ -717,7 +738,7 @@ async function handleAddToAlbum(request, env, ctx, params, url, cfg) {
 // ── Admin: 从图册移除图片 ─────────────────
 
 async function handleRemoveFromAlbum(request, env, ctx, params, url, cfg) {
-  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.DB) return json({ error: "DB not configured" }, 503);
     await env.DB.prepare("DELETE FROM album_images WHERE album_id=? AND image_id=?")
       .bind(params.id, params.imgId).run();
@@ -728,7 +749,7 @@ async function handleRemoveFromAlbum(request, env, ctx, params, url, cfg) {
 // ── Admin: 获取单张图片（含所属图册）─────────
 
 async function handleGetImage(request, env, ctx, params, url, cfg) {
-  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.DB) return json({ error: "DB not configured" }, 503);
   const img = await env.DB.prepare("SELECT * FROM images WHERE id=?").bind(params.id).first();
   if (!img) return json({ error: "Not found" }, 404);
@@ -742,7 +763,7 @@ async function handleGetImage(request, env, ctx, params, url, cfg) {
 // ── Admin: 修改图片信息 ─────────────────────
 
 async function handleUpdateImage(request, env, ctx, params, url, cfg) {
-  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.DB) return json({ error: "DB not configured" }, 503);
   let body;
   try { body = await request.json(); }
@@ -777,7 +798,7 @@ async function handleUpdateImage(request, env, ctx, params, url, cfg) {
 // ── Admin: 重命名图册 ─────────────────────
 
 async function handleRenameAlbum(request, env, ctx, params, url, cfg) {
-  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.DB) return json({ error: "DB not configured" }, 503);
   let body;
   try { body = await request.json(); }
@@ -791,7 +812,7 @@ async function handleRenameAlbum(request, env, ctx, params, url, cfg) {
 // ── Admin: 同步 Wallhaven 收藏 ─────────────
 
 async function handleSyncFavorites(request, env, ctx, params, url, cfg) {
-  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.DB) return json({ error: "DB not configured" }, 503);
   if (!cfg.wallhavenApiKey) return json({ error: "WALLHAVEN_API_KEY not configured" }, 503);
 
@@ -892,7 +913,7 @@ export default {
         handleAddImages, handleDeleteImage, handleListImages,
         handleCreateAlbum, handleListAlbums, handleDeleteAlbum,
         handleAddToAlbum, handleRemoveFromAlbum, handleGetImage,
-        handleUpdateImage, handleRenameAlbum, handleSyncFavorites,
+        handleUpdateImage, handleRenameAlbum, handleAdminLogin, handleSyncFavorites,
       };
       const fn = handlers[match.handler];
       if (!fn) return json({ error: "Handler not found" }, 500);
@@ -1001,13 +1022,11 @@ hr{border:none;border-top:1px solid #334155;margin:16px 0}
 <div id="app"></div>
 <script>
 const SCRIPT_MODE = {{SECRET_OK}};
-const S = new URLSearchParams(location.search).get("secret") || "";
-
-function qs(params){const p=new URLSearchParams(params);p.set("secret",S);return p.toString()}
+function qs(params){const p=new URLSearchParams(params);return p.toString()}
 async function api(method,path,body){
   const opt={method,headers:{}};
   if(body){opt.headers["Content-Type"]="application/json";opt.body=JSON.stringify(body)}
-  const sep=path.includes("?")?"&":"?";const r=await fetch(path+sep+qs({}),opt);
+  const r=await fetch(path,opt);
   return r.json();
 }
 async function apiPost(path,body){return api("POST",path,body)}
@@ -1030,10 +1049,17 @@ if(!SCRIPT_MODE){
   <button onclick="login()">验证</button>
   <div class="error hidden" id="authError">密钥验证失败</div>
 </div>\`;
-  window.login=function(){
+  window.login=async function(){
     const v=document.getElementById("secretInput").value;
     if(!v)return;
-    location.href="/admin?secret="+encodeURIComponent(v);
+    try {
+      const r=await fetch("/admin/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({secret:v})});
+      const d=await r.json();
+      if(d.success) location.reload();
+      else document.getElementById("authError").classList.remove("hidden");
+    } catch(e) {
+      document.getElementById("authError").classList.remove("hidden");
+    }
   };
   throw null; // stop rendering
 }
@@ -1388,7 +1414,7 @@ window.loadCookieStatus=async function(){
 window.doSetCookie=async function(){
   const cookie=document.getElementById("cookieInput").value.trim();
   if(!cookie)return toast("请粘贴 Cookie 字符串","error");
-  const r=await fetch("/admin/set-cookie?"+qs({cookie:encodeURIComponent(cookie)}));
+  const r=await fetch("/admin/set-cookie?cookie="+encodeURIComponent(cookie));
   const data=await r.json();
   if(data.success){toast("Cookie 已保存");loadCookieStatus();document.getElementById("cookieInput").value=""}
   else toast(data.error||"保存失败","error");
