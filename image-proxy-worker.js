@@ -10,6 +10,7 @@ const routes = [
   { method: "GET",    pattern: /^\/proxy$/,                                     handler: "handleProxy" },
   { method: "GET",    pattern: /^\/random$/,                                    handler: "handleRandom" },
   { method: "GET",    pattern: /^\/api\/albums$/,                              handler: "handlePublicAlbums" },
+  { method: "GET",    pattern: /^\/api\/albums\/(?<id>\d+)$/,                  handler: "handlePublicAlbumDetail" },
   { method: "GET",    pattern: /^\/admin\/set-cookie$/,                         handler: "handleSetCookie" },
   { method: "GET",    pattern: /^\/admin\/cookie-status$/,                      handler: "handleCookieStatus" },
   { method: "GET",    pattern: /^\/admin$/,                                     handler: "handleAdminPage" },
@@ -495,7 +496,7 @@ async function handleProxy(request, env, ctx, params, url, cfg) {
 // ── 随机壁纸 ──────────────────────────────
 
 async function handleRandom(request, env, ctx, params, url, cfg) {
-  const category = url.searchParams.get("category");
+  let category = url.searchParams.get("category");
   const purity = url.searchParams.get("purity");
   const album = url.searchParams.get("album");
   const tag = url.searchParams.get("tag");
@@ -504,6 +505,12 @@ async function handleRandom(request, env, ctx, params, url, cfg) {
   const useProxy = url.searchParams.get("proxy") !== "0";
 
   if (!env.DB) return json({ error: "DB not configured" }, 503);
+
+  // 未指定 category 时，根据 User-Agent 自动判断设备
+  if (!category) {
+    const ua = (request.headers.get("User-Agent") || "").toLowerCase();
+    category = /mobile|android|iphone|ipad|phone/i.test(ua) ? "mobile" : "pc";
+  }
 
   const wheres = [];
   const binds = [];
@@ -517,8 +524,14 @@ async function handleRandom(request, env, ctx, params, url, cfg) {
     }
   }
   if (album) {
-    wheres.push("i.id IN (SELECT ai.image_id FROM album_images ai JOIN albums a ON ai.album_id=a.id WHERE a.name=?)");
-    binds.push(album);
+    // 支持按 ID 或名称查找
+    if (/^\d+$/.test(album)) {
+      wheres.push("i.id IN (SELECT ai.image_id FROM album_images ai WHERE ai.album_id=?)");
+      binds.push(parseInt(album, 10));
+    } else {
+      wheres.push("i.id IN (SELECT ai.image_id FROM album_images ai JOIN albums a ON ai.album_id=a.id WHERE a.name=?)");
+      binds.push(album);
+    }
   }
   if (tag) {
     const list = tag.split(",").filter(Boolean);
@@ -575,6 +588,19 @@ async function handlePublicAlbums(request, env, ctx, params, url, cfg) {
     FROM albums a ORDER BY a.updated_at DESC
   `).all();
   return json({ albums: r.results || [] });
+}
+
+async function handlePublicAlbumDetail(request, env, ctx, params, url, cfg) {
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  const albumId = params.id;
+  const album = await env.DB.prepare("SELECT * FROM albums WHERE id=?").bind(albumId).first();
+  if (!album) return json({ error: "Album not found" }, 404);
+  const images = await env.DB.prepare(`
+    SELECT i.* FROM images i
+    JOIN album_images ai ON ai.image_id=i.id
+    WHERE ai.album_id=? ORDER BY ai.sort_order, i.id
+  `).bind(albumId).all();
+  return json({ album, images: images.results || [] });
 }
 
 // ── Admin: set-cookie ─────────────────────
@@ -1050,6 +1076,8 @@ textarea{width:100%;min-height:180px;padding:12px;border:1px solid #334155;borde
 .mt-12{margin-top:12px}
 .mb-12{margin-bottom:12px}
 .ml-4{margin-left:4px}
+.url-row{display:flex;gap:8px;margin:4px 0 8px}
+.url-inp{flex:1;padding:8px 10px;background:#1e293b;border:1px solid #334155;border-radius:6px;color:#e2e8f0;font-size:12px}
 .flex{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px}
 .grid-item{background:#0f172a;border-radius:8px;overflow:hidden;position:relative}
@@ -1246,7 +1274,7 @@ function renderAlbums(){return\`
   <h3>图册列表</h3>
   \${state.albums.length===0?'<div class="empty">暂无图册</div>':''}
   <div class="album-list">
-    \${state.albums.map(a=>'<div class="album-item"><div style="cursor:pointer;flex:1" onclick="switchTab(\\'browse\\','+a.id+')"><div class="name">'+a.name+'</div><div class="count">'+a.image_count+' 张</div></div><div class="actions"><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doRenameAlbum('+a.id+')">✏️</button><button class="btn btn-sm btn-danger" onclick="event.stopPropagation();doDeleteAlbum('+a.id+')">删除</button></div></div>').join("")}
+    \${state.albums.map(a=>'<div class="album-item"><div style="cursor:pointer;flex:1" onclick="switchTab(\\'browse\\','+a.id+')"><div class="name">'+a.name+'</div><div class="count">'+a.image_count+' 张</div></div><div class="actions"><button class="btn btn-sm outline" onclick="event.stopPropagation();doShowAlbumUrl('+a.id+',\\''+a.name.replace(/'/g,"\\'")+'\\')">🔗</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doRenameAlbum('+a.id+')">✏️</button><button class="btn btn-sm btn-danger" onclick="event.stopPropagation();doDeleteAlbum('+a.id+')">删除</button></div></div>').join("")}
   </div>
 </div>\`;}
 
@@ -1314,6 +1342,28 @@ function renderSettings(){return\`
 
 // ─── Actions ───
 window.switchTab=function(t,albumId){state.tab=t;render();if(t==="browse"){if(albumId){const s=document.getElementById("browseAlbumFilter");if(s)s.value=albumId}loadImages(1)}if(t==="albums")loadAlbums().then(render);if(t==="settings")loadSettings()};
+
+window.doShowAlbumUrl=function(id,name){
+  const base=location.origin;
+  const html='<div class="modal-overlay" onclick="if(event.target===this)this.remove()"><div class="modal"><h3 style="margin-bottom:12px">📎 '+name+'</h3>'
+    +'<label style="font-size:12px;color:#94a3b8">随机获取一张图</label>'
+    +'<div class="url-row"><input class="inp url-inp" readonly value="'+base+'/random?album='+id+'" id="url1"><button class="btn btn-sm btn-primary" onclick="copyUrl(\\'url1\\')">复制</button></div>'
+    +'<label style="font-size:12px;color:#94a3b8;margin-top:8px;display:block">JSON 格式（支持分类/过滤）</label>'
+    +'<div class="url-row"><input class="inp url-inp" readonly value="'+base+'/random?album='+id+'&category=pc&purity=sfw" id="url2"><button class="btn btn-sm btn-primary" onclick="copyUrl(\\'url2\\')">复制</button></div>'
+    +'<label style="font-size:12px;color:#94a3b8;margin-top:8px;display:block">列出图册所有图片</label>'
+    +'<div class="url-row"><input class="inp url-inp" readonly value="'+base+'/api/albums/'+id+'" id="url3"><button class="btn btn-sm btn-primary" onclick="copyUrl(\\'url3\\')">复制</button></div>'
+    +'<div style="margin-top:16px;text-align:right"><button class="btn btn-primary" onclick="this.closest(\\'.modal-overlay\\').remove()">关闭</button></div></div></div>';
+  const el=document.createElement("div");
+  el.innerHTML=html;
+  document.body.appendChild(el.firstElementChild);
+};
+
+window.copyUrl=function(id){
+  const inp=document.getElementById(id);
+  if(!inp)return;
+  inp.select();navigator.clipboard?.writeText(inp.value);
+  toast("已复制");
+};
 window.doAdd=async function(){
   const text=document.getElementById("addUrls").value;
   if(!text.trim())return toast("请先粘贴图片地址","error");
