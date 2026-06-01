@@ -1022,13 +1022,14 @@ async function handleRefreshImageMeta(request, env, ctx, params, url, cfg) {
     ? (meta.dimension_x / meta.dimension_y).toFixed(2) : null;
   await env.DB.prepare(`
     UPDATE images SET width=?,height=?,ratio=?,purity=?,wh_category=?,
-      thumbnail=COALESCE(?,thumbnail),tags_raw=?,ratio_group=?
+      thumbnail=COALESCE(?,thumbnail),tags_raw=?,category=?,ratio_group=?
     WHERE id=?
   `).bind(
     meta.dimension_x, meta.dimension_y, ratio,
     meta.purity || "sfw", meta.category || null,
     meta.thumbs?.small || null,
     JSON.stringify((meta.tags || []).map(t => t.name)),
+    classifyCategory(meta.dimension_x, meta.dimension_y),
     classifyRatioGroup(meta.dimension_x, meta.dimension_y),
     img.id,
   ).run();
@@ -1197,8 +1198,8 @@ async function processScanBatch(env, taskKey, apiKey) {
             wh_category= COALESCE(wh_category, ?),
             thumbnail  = COALESCE(thumbnail, ?),
             tags_raw   = CASE WHEN tags_raw='[]' OR tags_raw IS NULL THEN ? ELSE tags_raw END,
-            ratio_group= COALESCE(NULLIF(ratio_group,'unknown'), ?),
-            category   = COALESCE(NULLIF(category,'pc'), ?)
+            category   = ?,
+            ratio_group= ?
         WHERE wh_id = ?
       `).bind(
         meta.dimension_x, meta.dimension_y, ratio,
@@ -1206,8 +1207,8 @@ async function processScanBatch(env, taskKey, apiKey) {
         meta.category || null,
         meta.thumbs?.small || null,
         JSON.stringify((meta.tags || []).map(t => t.name)),
-        classifyRatioGroup(meta.dimension_x, meta.dimension_y),
         classifyCategory(meta.dimension_x, meta.dimension_y),
+        classifyRatioGroup(meta.dimension_x, meta.dimension_y),
         whId,
       ).run();
       if (meta.tags && meta.tags.length > 0) {
