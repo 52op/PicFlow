@@ -1586,6 +1586,10 @@ if(!SCRIPT_MODE){
   };
   throw null; // stop rendering
 }
+window.doLogout=async function(){
+  await fetch("/admin/logout",{method:"POST"});
+  location.reload();
+};
 
 // ─── App ───
 const state={tab:"add",albums:[],images:[],totalImages:0,page:1,perPage:24,loading:false,syncCollections:[],catRadio:"auto",currentScanAlbum:0,scanPoll:null};
