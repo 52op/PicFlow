@@ -136,6 +136,9 @@ async function loadConfig(env) {
           if (r.key === "wallhaven_api_key" && r.value) cfg.wallhavenApiKey = r.value;
           if (r.key === "wallhaven_username" && r.value) cfg.wallhavenUsername = r.value;
           if (r.key === "wallhaven_cookie" && r.value) cfg.wallhavenCookie = r.value;
+          if (r.key === "allowed_hosts" && r.value) cfg.allowedHosts = parseList(r.value);
+          if (r.key === "allowed_origins" && r.value) cfg.allowedOrigins = parseList(r.value);
+          if (r.key === "disable_origin_check" && r.value) cfg.disableOriginCheck = r.value === "true";
         }
       }
     } catch {}
@@ -750,7 +753,7 @@ async function handleAdminLogout(request, env, ctx, params, url, cfg) {
 
 async function handleGetSettings(request, env, ctx, params, url, cfg) {
   if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
-  const keys = ["admin_secret","wallhaven_api_key","wallhaven_username","wallhaven_cookie"];
+  const keys = ["admin_secret","wallhaven_api_key","wallhaven_username","wallhaven_cookie","allowed_hosts","allowed_origins","disable_origin_check"];
   const result = {};
   for (const k of keys) result[k] = "";
   if (env.DB) {
@@ -759,10 +762,11 @@ async function handleGetSettings(request, env, ctx, params, url, cfg) {
       if (rows.results) for (const r of rows.results) result[r.key] = r.value;
     } catch {}
   }
-  // 掩码显示敏感值
+  // 仅 admin_secret 掩码显示，其它字段原文返回
   const masked = {};
   for (const [k, v] of Object.entries(result)) {
-    masked[k] = v ? v.slice(0, 4) + "****" : "";
+    if (k === "admin_secret") masked[k] = v ? v.slice(0, 4) + "****" : "";
+    else masked[k] = v || "";
   }
   return json({ ...masked, _has_cookie: !!result.wallhaven_cookie });
 }
@@ -775,7 +779,7 @@ async function handleSaveSettings(request, env, ctx, params, url, cfg) {
   let body;
   try { body = await request.json(); }
   catch { return json({ error: "Invalid JSON" }, 400); }
-  const allowed = ["admin_secret","wallhaven_api_key","wallhaven_username","wallhaven_cookie"];
+  const allowed = ["admin_secret","wallhaven_api_key","wallhaven_username","wallhaven_cookie","allowed_hosts","allowed_origins","disable_origin_check"];
   const stmt = env.DB.prepare("INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES (?,?,datetime('now'))");
   const batch = [];
   for (const k of allowed) {
@@ -1101,6 +1105,7 @@ async function handlePublicGallery(request, env, ctx, params, url, cfg) {
   if (!env.DB) return new Response("DB not configured", { status: 503 });
   const r = await env.DB.prepare(`
     SELECT a.*,
+      (SELECT COUNT(*) FROM album_images WHERE album_id=a.id) AS image_count,
       (SELECT i.thumbnail FROM album_images ai JOIN images i ON i.id=ai.image_id WHERE ai.album_id=a.id LIMIT 1) AS cover
     FROM albums a WHERE a.is_public=1 ORDER BY a.updated_at DESC
   `).all();
@@ -1759,6 +1764,14 @@ function renderSettings(){return\`
   <input type="text" id="setUsername" placeholder="留空则不修改">
   <label>Wallhaven Cookie（用于访问 R18 图片）</label>
   <textarea id="setCookie" placeholder="remember_token=xxx; laravel_session=xxx" style="min-height:60px"></textarea>
+  <label>允许代理的 Host (allowed_hosts，逗号分隔，支持https://*.ex.com通配)</label>
+  <input type="text" id="setAllowedHosts" placeholder="example.com, img.example.com">
+  <label>允许访问的 Origin (allowed_origins，逗号分隔，支持https://*.ex.com通配)</label>
+  <input type="text" id="setAllowedOrigins" placeholder="https://example.com">
+  <label style="display:flex;align-items:center;gap:8px;margin-top:12px;cursor:pointer">
+    <input type="checkbox" id="setDisableOriginCheck">
+    <span>禁用 Origin 校验 (disable_origin_check)</span>
+  </label>
   <div id="settingsStatus" style="font-size:13px;color:#94a3b8;margin-top:8px"></div>
   <button class="btn btn-primary mt-12" onclick="doSaveSettings()">保存设置</button>
 </div>\`;}
@@ -2131,11 +2144,17 @@ window.loadSettings=async function(){
   const elUser=document.getElementById("setUsername");
   const elCookie=document.getElementById("setCookie");
   const elSecret=document.getElementById("setAdminSecret");
-  if(elApi)elApi.placeholder=r.wallhaven_api_key||"未设置";
-  if(elUser)elUser.placeholder=r.wallhaven_username||"未设置";
+  const elHosts=document.getElementById("setAllowedHosts");
+  const elOrigins=document.getElementById("setAllowedOrigins");
+  const elDisable=document.getElementById("setDisableOriginCheck");
+  if(elApi)elApi.value=r.wallhaven_api_key||"";
+  if(elUser)elUser.value=r.wallhaven_username||"";
   if(elSecret)elSecret.placeholder="当前: "+(r.admin_secret||"未设置");
-  if(elCookie)elCookie.placeholder=r._has_cookie?"Cookie 已设置，留空不修改":"未设置 Cookie";
-  div.innerHTML='当前: API Key <b>'+(r.wallhaven_api_key||'<span style="color:#ef4444">未设置</span>')+'</b> · 用户名 <b>'+(r.wallhaven_username||'<span style="color:#ef4444">未设置</span>')+'</b> · Cookie <b>'+(r._has_cookie?'<span style="color:#22c55e">✅</span>':'<span style="color:#ef4444">❌</span>')+'</b>';
+  if(elCookie)elCookie.value=r.wallhaven_cookie||"";
+  if(elHosts)elHosts.value=r.allowed_hosts||"";
+  if(elOrigins)elOrigins.value=r.allowed_origins||"";
+  if(elDisable)elDisable.checked=r.disable_origin_check==="true";
+  div.innerHTML='当前: API Key <b>'+(r.wallhaven_api_key?'<span style="color:#22c55e">✅</span>':'<span style="color:#ef4444">未设置</span>')+'</b> · 用户名 <b>'+(r.wallhaven_username||'<span style="color:#ef4444">未设置</span>')+'</b> · Cookie <b>'+(r._has_cookie?'<span style="color:#22c55e">✅</span>':'<span style="color:#ef4444">❌</span>')+'</b>';
 };
 window.doSaveSettings=async function(){
   const body={};
@@ -2143,13 +2162,19 @@ window.doSaveSettings=async function(){
   const vApi=document.getElementById("setApiKey")?.value;
   const vUser=document.getElementById("setUsername")?.value;
   const vCookie=document.getElementById("setCookie")?.value;
+  const vHosts=document.getElementById("setAllowedHosts")?.value;
+  const vOrigins=document.getElementById("setAllowedOrigins")?.value;
+  const vDisable=document.getElementById("setDisableOriginCheck");
   if(vSecret)body.admin_secret=vSecret;
   if(vApi)body.wallhaven_api_key=vApi;
   if(vUser)body.wallhaven_username=vUser;
   if(vCookie)body.wallhaven_cookie=vCookie;
+  if(vHosts)body.allowed_hosts=vHosts;
+  if(vOrigins)body.allowed_origins=vOrigins;
+  if(vDisable)body.disable_origin_check=vDisable.checked?"true":"false";
   if(!Object.keys(body).length)return toast("没有要保存的内容","error");
   const r=await api("POST","/admin/settings",body);
-  if(r.success){toast("设置已保存，部分配置需要重新登录或刷新");loadSettings();document.querySelectorAll("#settingsTab input,#settingsTab textarea").forEach(e=>e.value="")}
+  if(r.success){toast("设置已保存，部分配置需要重新登录或刷新");loadSettings();document.querySelectorAll("#settingsTab input[type=text],#settingsTab input[type=password],#settingsTab textarea").forEach(e=>e.value="")}
   else toast(r.error||"保存失败","error");
 };
 
