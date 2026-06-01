@@ -1,368 +1,152 @@
-/**
- * Cloudflare Workers 图片访问代理
- * 支持缓存、白名单、CORS、Wallhaven Cookie 自动续期
- *
- * ─── 环境变量配置 ───
- * Workers & Pages → 你的 Worker → Settings → Variables and Secrets
- *
- * ┌──────────────────────┬────────┬──────────────────────────────────────────────────────┐
- * │ 变量名                │ 类型   │ 说明                                                  │
- * ├──────────────────────┼────────┼──────────────────────────────────────────────────────┤
- * │ WALLHAVEN_API_KEY    │ Secret │ Wallhaven API Key，用于 /api/v1/ 接口                  │
- * │ ADMIN_SECRET         │ Secret │ 管理接口鉴权密钥，用于写入初始 Cookie                   │
- * │ ALLOWED_HOSTS        │ 文本   │ 允许代理的域名，逗号分隔；留空不限制                     │
- * │ ALLOWED_ORIGINS      │ 文本   │ 允许调用的来源，逗号分隔；支持通配符；留空不限制          │
- * │ DISABLE_ORIGIN_CHECK │ 文本   │ "true" 跳过来源校验                                    │
- * └──────────────────────┴────────┴──────────────────────────────────────────────────────┘
- *
- * ─── KV 绑定 ───
- * Workers & Pages → 你的 Worker → Settings → Bindings → Add → KV Namespace
- * Variable name: KV，绑定到你创建的 KV namespace
- *
- * ─── 初始化 Cookie（只需做一次）───
- * GET /admin/set-cookie?secret=<ADMIN_SECRET>&cookie=<从浏览器复制的完整Cookie>
- *
- * ─── Cookie 自动续期原理 ───
- * 每次请求图片时，Worker 检查响应头里的 Set-Cookie，
- * 若 wallhaven 下发了新 Cookie，自动合并更新到 KV，实现滚动续期。
- * 只要定期有请求，Cookie 就不会过期。
- *
- * ─── 使用方法 ───
- * https://your-worker.workers.dev/proxy?url=https://w.wallhaven.cc/full/xx/wallhaven-xxxx.jpg
- *
- * ─── 调试 ───
- * 响应头 X-Cache: HIT  → 来自缓存
- * 响应头 X-Cache: MISS → 回源拉取
- */
-
 const CACHE_MAX_AGE = 86400;
 const KV_COOKIE_KEY = "wallhaven_cookie";
+const MAX_API_CONCURRENCY = 3;
+const ADMIN_PAGE_HTML = getAdminPageHTML();
+let dbInitialized = false;
 
-// ─────────────────────────────────────────────
-// 配置解析
-// ─────────────────────────────────────────────
+// ─── 路由表 ──────────────────────────────────
+
+const routes = [
+  { method: "GET",    pattern: /^\/$/,                                          handler: "handleRoot" },
+  { method: "GET",    pattern: /^\/proxy$/,                                     handler: "handleProxy" },
+  { method: "GET",    pattern: /^\/random$/,                                    handler: "handleRandom" },
+  { method: "GET",    pattern: /^\/api\/albums$/,                              handler: "handlePublicAlbums" },
+  { method: "GET",    pattern: /^\/admin\/set-cookie$/,                         handler: "handleSetCookie" },
+  { method: "GET",    pattern: /^\/admin\/cookie-status$/,                      handler: "handleCookieStatus" },
+  { method: "GET",    pattern: /^\/admin$/,                                     handler: "handleAdminPage" },
+  { method: "POST",   pattern: /^\/admin\/images\/add$/,                        handler: "handleAddImages" },
+  { method: "DELETE", pattern: /^\/admin\/images\/(?<id>\d+)$/,                handler: "handleDeleteImage" },
+  { method: "GET",    pattern: /^\/admin\/images$/,                             handler: "handleListImages" },
+  { method: "POST",   pattern: /^\/admin\/albums$/,                             handler: "handleCreateAlbum" },
+  { method: "GET",    pattern: /^\/admin\/albums$/,                             handler: "handleListAlbums" },
+  { method: "DELETE", pattern: /^\/admin\/albums\/(?<id>\d+)$/,                handler: "handleDeleteAlbum" },
+  { method: "POST",   pattern: /^\/admin\/albums\/(?<id>\d+)\/images$/,        handler: "handleAddToAlbum" },
+  { method: "DELETE", pattern: /^\/admin\/albums\/(?<id>\d+)\/images\/(?<imgId>\d+)$/, handler: "handleRemoveFromAlbum" },
+  { method: "POST",   pattern: /^\/admin\/sync\/favorites$/,                    handler: "handleSyncFavorites" },
+];
+
+function matchRoute(method, pathname) {
+  for (const r of routes) {
+    const m = pathname.match(r.pattern);
+    if (r.method === method && m) return { handler: r.handler, params: m.groups || {} };
+  }
+  return null;
+}
+
+// ─── DDL 初始化 ─────────────────────────────
+
+const DDL_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS images (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    wh_id TEXT, source TEXT NOT NULL DEFAULT 'unknown',
+    url TEXT NOT NULL, thumbnail TEXT,
+    width INTEGER, height INTEGER, ratio TEXT,
+    category TEXT DEFAULT 'pc', purity TEXT DEFAULT 'sfw',
+    wh_category TEXT, tags_raw TEXT DEFAULT '[]',
+    created_at TEXT DEFAULT (datetime('now'))
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_img_url ON images(url)`,
+  `CREATE INDEX IF NOT EXISTS idx_img_category ON images(category)`,
+  `CREATE INDEX IF NOT EXISTS idx_img_purity ON images(purity)`,
+  `CREATE TABLE IF NOT EXISTS albums (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE, description TEXT DEFAULT '',
+    cover TEXT, created_at TEXT DEFAULT (datetime('now')),
+    updated_at TEXT DEFAULT (datetime('now'))
+  )`,
+  `CREATE TABLE IF NOT EXISTS album_images (
+    album_id INTEGER NOT NULL, image_id INTEGER NOT NULL,
+    sort_order INTEGER DEFAULT 0,
+    PRIMARY KEY (album_id, image_id),
+    FOREIGN KEY (album_id) REFERENCES albums(id) ON DELETE CASCADE,
+    FOREIGN KEY (image_id) REFERENCES images(id) ON DELETE CASCADE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_album_img_image ON album_images(image_id)`,
+  `CREATE TABLE IF NOT EXISTS image_tags (
+    image_id INTEGER NOT NULL, tag TEXT NOT NULL,
+    PRIMARY KEY (image_id, tag),
+    FOREIGN KEY (image_id) REFERENCES images(id) ON DELETE CASCADE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_tag ON image_tags(tag)`,
+];
+
+async function ensureDB(env) {
+  if (!env.DB) return false;
+  if (dbInitialized) return true;
+  for (const sql of DDL_STATEMENTS) {
+    await env.DB.prepare(sql).run();
+  }
+  dbInitialized = true;
+  return true;
+}
+
+// ─── 工具函数 ─────────────────────────────
 
 function parseList(str) {
   if (!str || !str.trim()) return [];
-  return str.split(",").map((s) => s.trim()).filter(Boolean);
+  return str.split(",").map(s => s.trim()).filter(Boolean);
 }
 
 function loadConfig(env) {
   return {
-    wallhavenApiKey:    env.WALLHAVEN_API_KEY     || "",
-    adminSecret:        env.ADMIN_SECRET           || "",
-    allowedHosts:       parseList(env.ALLOWED_HOSTS),
-    allowedOrigins:     parseList(env.ALLOWED_ORIGINS),
+    wallhavenApiKey: env.WALLHAVEN_API_KEY || "",
+    wallhavenUsername: env.WALLHAVEN_USERNAME || "",
+    adminSecret: env.ADMIN_SECRET || "",
+    allowedHosts: parseList(env.ALLOWED_HOSTS),
+    allowedOrigins: parseList(env.ALLOWED_ORIGINS),
     disableOriginCheck: (env.DISABLE_ORIGIN_CHECK || "").trim().toLowerCase() === "true",
   };
 }
 
-// ─────────────────────────────────────────────
-// Cookie 管理（读写 KV）
-// ─────────────────────────────────────────────
-
-/** 从 KV 读取当前 Cookie */
-async function getCookie(env) {
-  if (!env.KV) return "";
-  return (await env.KV.get(KV_COOKIE_KEY)) || "";
+function json(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status, headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+  });
 }
 
-/** 将新 Cookie 写入 KV */
-async function saveCookie(env, cookie) {
-  if (!env.KV || !cookie) return;
-  await env.KV.put(KV_COOKIE_KEY, cookie);
+function html(body, status = 200) {
+  return new Response(body, {
+    status, headers: { "Content-Type": "text/html; charset=utf-8" },
+  });
 }
-
-/**
- * 解析 Set-Cookie 响应头，将新值合并进现有 Cookie 字符串。
- * wallhaven 用 remember_token + laravel_session 两个 key，
- * 服务器滚动刷新时只会更新其中一个，需要合并而非完全替换。
- */
-function mergeCookies(existing, setCookieHeaders) {
-  // 把现有 cookie 字符串解析成 Map
-  const cookieMap = new Map();
-  for (const pair of existing.split(";")) {
-    const idx = pair.indexOf("=");
-    if (idx === -1) continue;
-    const k = pair.slice(0, idx).trim();
-    const v = pair.slice(idx + 1).trim();
-    if (k) cookieMap.set(k, v);
-  }
-
-  // 用 Set-Cookie 头里的新值覆盖对应 key
-  for (const header of setCookieHeaders) {
-    // Set-Cookie 格式: name=value; Path=/; HttpOnly; ...
-    const firstPair = header.split(";")[0].trim();
-    const idx = firstPair.indexOf("=");
-    if (idx === -1) continue;
-    const k = firstPair.slice(0, idx).trim();
-    const v = firstPair.slice(idx + 1).trim();
-    if (k) cookieMap.set(k, v);
-  }
-
-  return Array.from(cookieMap.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
-}
-
-// ─────────────────────────────────────────────
-// 主逻辑
-// ─────────────────────────────────────────────
-
-export default {
-  async fetch(request, env, ctx) {
-    const cfg = loadConfig(env);
-
-    if (request.method === "OPTIONS") return handleCors(request, cfg);
-    if (request.method !== "GET") return errorResponse(405, "Method Not Allowed");
-
-    const url = new URL(request.url);
-
-    // 健康检查
-    if (url.pathname === "/" || url.pathname === "") {
-      return new Response(
-        JSON.stringify({ status: "ok", message: "Image Proxy is running." }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
-      );
-    }
-
-    // ── 管理接口：写入初始 Cookie ──
-    if (url.pathname === "/admin/set-cookie") {
-      return handleSetCookie(url, env, cfg);
-    }
-
-    // ── 管理接口：查看 Cookie 是否存在（不显示内容）──
-    if (url.pathname === "/admin/cookie-status") {
-      return handleCookieStatus(url, env, cfg);
-    }
-
-    if (url.pathname !== "/proxy") {
-      return errorResponse(404, "Not Found. Use /proxy?url=<image_url>");
-    }
-
-    // ── 来源校验 ──
-    if (!cfg.disableOriginCheck && cfg.allowedOrigins.length > 0) {
-      const origin = request.headers.get("Origin") || "";
-      if (!isOriginAllowed(origin, cfg.allowedOrigins)) {
-        return errorResponse(403, `Origin not allowed: ${origin}`);
-      }
-    }
-
-    // ── 参数校验 ──
-    const targetUrl = url.searchParams.get("url");
-    if (!targetUrl) return errorResponse(400, 'Missing required parameter: "url"');
-
-    let parsedTarget;
-    try {
-      parsedTarget = new URL(targetUrl);
-    } catch {
-      return errorResponse(400, `Invalid URL: ${targetUrl}`);
-    }
-
-    if (parsedTarget.protocol !== "https:") {
-      return errorResponse(403, "Only HTTPS target URLs are allowed");
-    }
-
-    if (isPrivateHost(parsedTarget.hostname)) {
-      return errorResponse(403, "Private/internal addresses are not allowed");
-    }
-
-    if (cfg.allowedHosts.length > 0 && !cfg.allowedHosts.includes(parsedTarget.hostname)) {
-      return errorResponse(403, `Host not in allowlist: ${parsedTarget.hostname}`);
-    }
-
-    // ── 缓存查询 ──
-    const cache = caches.default;
-    const cacheKey = new Request(targetUrl);
-    const requestOrigin = request.headers.get("Origin") || "";
-
-    const cachedResponse = await cache.match(cacheKey);
-    if (cachedResponse) {
-      return addCorsHeaders(
-        new Response(cachedResponse.body, {
-          status: cachedResponse.status,
-          headers: buildHeaders(
-            cachedResponse.headers.get("Content-Type"),
-            cachedResponse.headers.get("Content-Length"),
-            "HIT"
-          ),
-        }),
-        requestOrigin, cfg
-      );
-    }
-
-    // ── 回源请求 ──
-    const isWallhaven = parsedTarget.hostname.endsWith("wallhaven.cc");
-    const isApiEndpoint = parsedTarget.pathname.startsWith("/api/");
-
-    const fetchHeaders = {
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-      Referer: isWallhaven ? `${parsedTarget.protocol}//wallhaven.cc/` : `${parsedTarget.protocol}//${parsedTarget.hostname}/`,
-      Accept: "image/webp,image/apng,image/*,*/*;q=0.8",
-      "Accept-Encoding": "gzip, deflate, br",
-    };
-
-    if (isWallhaven) {
-      if (isApiEndpoint && cfg.wallhavenApiKey) {
-        // API 接口用 API Key
-        fetchHeaders["X-API-Key"] = cfg.wallhavenApiKey;
-      } else if (!isApiEndpoint) {
-        // 图片直链用 Cookie（从 KV 读取）
-        const cookie = await getCookie(env);
-        if (cookie) fetchHeaders["Cookie"] = cookie;
-      }
-    }
-
-    let originResponse;
-    try {
-      originResponse = await fetch(new Request(targetUrl, {
-        method: "GET",
-        headers: fetchHeaders,
-        redirect: "follow",
-      }));
-    } catch (err) {
-      return errorResponse(502, `Failed to fetch origin: ${err.message}`);
-    }
-
-    if (!originResponse.ok) {
-      return errorResponse(originResponse.status, {
-        error: `Origin returned ${originResponse.status}: ${originResponse.statusText}`,
-        target: targetUrl,
-        hint: originResponse.status === 403
-          ? "源站拒绝访问，可能原因：1) Cookie 未初始化或已彻底过期，请重新调用 /admin/set-cookie  2) 源站封禁了 Cloudflare 出口 IP"
-          : originResponse.status === 404
-          ? "图片不存在或已被删除"
-          : undefined,
-      });
-    }
-
-    // ── 自动续期：检查 Set-Cookie 并更新 KV ──
-    if (isWallhaven && !isApiEndpoint) {
-      const setCookieHeaders = originResponse.headers.getAll
-        ? originResponse.headers.getAll("Set-Cookie")   // Cloudflare Workers 支持 getAll
-        : [originResponse.headers.get("Set-Cookie")].filter(Boolean);
-
-      if (setCookieHeaders.length > 0) {
-        ctx.waitUntil((async () => {
-          const existing = await getCookie(env);
-          const merged = mergeCookies(existing, setCookieHeaders);
-          await saveCookie(env, merged);
-        })());
-      }
-    }
-
-    // ── 校验必须是图片 ──
-    const contentType = originResponse.headers.get("Content-Type") || "";
-    if (!contentType.startsWith("image/")) {
-      return errorResponse(415, `Target is not an image (Content-Type: ${contentType})`);
-    }
-
-    const contentLength = originResponse.headers.get("Content-Length");
-
-    const baseResponse = new Response(originResponse.body, {
-      status: 200,
-      headers: buildHeaders(contentType, contentLength, "MISS"),
-    });
-
-    const responseToCache = baseResponse.clone();
-    const responseToReturn = addCorsHeaders(baseResponse, requestOrigin, cfg);
-
-    ctx.waitUntil(cache.put(cacheKey, responseToCache));
-
-    return responseToReturn;
-  },
-};
-
-// ─────────────────────────────────────────────
-// 管理接口处理
-// ─────────────────────────────────────────────
-
-/** GET /admin/set-cookie?secret=xxx&cookie=yyy — 写入初始 Cookie */
-async function handleSetCookie(url, env, cfg) {
-  if (!cfg.adminSecret) {
-    return errorResponse(503, "ADMIN_SECRET not configured");
-  }
-  if (url.searchParams.get("secret") !== cfg.adminSecret) {
-    return errorResponse(401, "Invalid secret");
-  }
-  if (!env.KV) {
-    return errorResponse(503, "KV binding not configured. Please bind a KV namespace named 'KV' in Worker settings.");
-  }
-
-  const cookie = url.searchParams.get("cookie");
-  if (!cookie) return errorResponse(400, 'Missing "cookie" parameter');
-
-  await saveCookie(env, cookie);
-  return new Response(
-    JSON.stringify({ success: true, message: "Cookie saved successfully." }),
-    { status: 200, headers: { "Content-Type": "application/json" } }
-  );
-}
-
-/** GET /admin/cookie-status?secret=xxx — 查看 Cookie 是否存在 */
-async function handleCookieStatus(url, env, cfg) {
-  if (!cfg.adminSecret) return errorResponse(503, "ADMIN_SECRET not configured");
-  if (url.searchParams.get("secret") !== cfg.adminSecret) {
-    return errorResponse(401, "Invalid secret");
-  }
-  if (!env.KV) return errorResponse(503, "KV binding not configured");
-
-  const cookie = await getCookie(env);
-  return new Response(
-    JSON.stringify({
-      has_cookie: !!cookie,
-      // 只显示前 20 个字符，避免泄露
-      preview: cookie ? cookie.slice(0, 20) + "..." : null,
-    }),
-    { status: 200, headers: { "Content-Type": "application/json" } }
-  );
-}
-
-// ─────────────────────────────────────────────
-// 工具函数
-// ─────────────────────────────────────────────
 
 function isPrivateHost(hostname) {
-  const privatePatterns = [
-    /^localhost$/i, /^127\./, /^10\./, /^172\.(1[6-9]|2\d|3[01])\./,
+  const p = [/^localhost$/i, /^127\./, /^10\./, /^172\.(1[6-9]|2\d|3[01])\./,
     /^192\.168\./, /^169\.254\./, /^0\.0\.0\.0$/, /^::1$/,
-    /^fc00:/i, /^fe80:/i, /\.internal$/i, /\.local$/i,
-  ];
-  return privatePatterns.some((p) => p.test(hostname));
+    /^fc00:/i, /^fe80:/i, /\.internal$/i, /\.local$/i];
+  return p.some(r => r.test(hostname));
 }
 
-function isOriginAllowed(origin, allowedList) {
+function isOriginAllowed(origin, list) {
   if (!origin) return false;
-  for (const pattern of allowedList) {
-    if (pattern === origin) return true;
-    if (pattern.includes("*")) {
-      const regexStr = "^" +
-        pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^.]+") +
-        "$";
-      if (new RegExp(regexStr).test(origin)) return true;
+  for (const p of list) {
+    if (p === origin) return true;
+    if (p.includes("*")) {
+      const re = "^" + p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^.]+") + "$";
+      if (new RegExp(re).test(origin)) return true;
     }
   }
   return false;
 }
 
 function buildHeaders(contentType, contentLength, cacheStatus) {
-  const headers = new Headers({
+  const h = new Headers({
     "Content-Type": contentType || "image/jpeg",
     "Cache-Control": `public, max-age=${CACHE_MAX_AGE}`,
-    "X-Cache": cacheStatus,
-    "X-Proxied-By": "CF-Worker",
+    "X-Cache": cacheStatus, "X-Proxied-By": "CF-Worker",
   });
-  if (contentLength) headers.set("Content-Length", contentLength);
-  return headers;
+  if (contentLength) h.set("Content-Length", contentLength);
+  return h;
 }
 
 function addCorsHeaders(response, origin, cfg) {
-  const headers = new Headers(response.headers);
+  const h = new Headers(response.headers);
   const useWhitelist = !cfg.disableOriginCheck && cfg.allowedOrigins.length > 0;
-  const allowOrigin = useWhitelist && origin ? origin : "*";
-  headers.set("Access-Control-Allow-Origin", allowOrigin);
-  headers.set("Access-Control-Allow-Methods", "GET, OPTIONS");
-  headers.set("Access-Control-Allow-Headers", "Content-Type");
-  if (useWhitelist) headers.set("Vary", "Origin");
-  return new Response(response.body, { status: response.status, headers });
+  h.set("Access-Control-Allow-Origin", useWhitelist && origin ? origin : "*");
+  h.set("Access-Control-Allow-Methods", "GET, OPTIONS");
+  h.set("Access-Control-Allow-Headers", "Content-Type");
+  if (useWhitelist) h.set("Vary", "Origin");
+  return new Response(response.body, { status: response.status, headers: h });
 }
 
 function handleCors(request, cfg) {
@@ -371,9 +155,7 @@ function handleCors(request, cfg) {
   const allowOrigin = useWhitelist
     ? isOriginAllowed(origin, cfg.allowedOrigins) ? origin : null
     : "*";
-
   if (!allowOrigin) return new Response(null, { status: 403 });
-
   return new Response(null, {
     status: 204,
     headers: {
@@ -386,12 +168,976 @@ function handleCors(request, cfg) {
   });
 }
 
-function errorResponse(status, message) {
-  const body = typeof message === "object"
-    ? JSON.stringify(message)
-    : JSON.stringify({ error: message });
-  return new Response(body, {
-    status,
-    headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+function checkSecret(url, cfg) {
+  if (!cfg.adminSecret) return false;
+  return url.searchParams.get("secret") === cfg.adminSecret;
+}
+
+// ─── Wallhaven URL / API 工具 ──────────────
+
+function extractWhId(urlStr) {
+  const m = urlStr.match(/wallhaven-([a-z0-9]+)\./i);
+  return m ? m[1] : null;
+}
+
+function urlToThumb(urlStr) {
+  const id = extractWhId(urlStr);
+  if (!id) return null;
+  const sub = id.slice(0, 2);
+  return `https://th.wallhaven.cc/small/${sub}/${id}.jpg`;
+}
+
+async function fetchWhMetadata(whId, apiKey) {
+  if (!apiKey || !whId) return null;
+  try {
+    const res = await fetch(`https://wallhaven.cc/api/v1/w/${whId}?apikey=${apiKey}`, {
+      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data.data) return null;
+    return data.data;
+  } catch { return null; }
+}
+
+function classifyCategory(width, height) {
+  if (!width || !height) return "pc";
+  return width > height ? "pc" : "mobile";
+}
+
+async function fetchWhCollections(apiKey) {
+  const res = await fetch(`https://wallhaven.cc/api/v1/collections?apikey=${apiKey}`, {
+    headers: { "User-Agent": "Mozilla/5.0" },
   });
+  if (!res.ok) throw new Error(`Failed to fetch collections: ${res.status}`);
+  return (await res.json()).data || [];
+}
+
+async function fetchCollectionPage(username, collectionId, page, apiKey) {
+  const res = await fetch(
+    `https://wallhaven.cc/api/v1/collections/${username}/${collectionId}?apikey=${apiKey}&page=${page}`,
+    { headers: { "User-Agent": "Mozilla/5.0" } },
+  );
+  if (!res.ok) throw new Error(`Failed to fetch collection: ${res.status}`);
+  return await res.json();
+}
+
+// ─── Cookie 管理 ───────────────────────────
+
+async function getCookie(env) {
+  if (!env.KV) return "";
+  return (await env.KV.get(KV_COOKIE_KEY)) || "";
+}
+
+async function saveCookie(env, cookie) {
+  if (!env.KV || !cookie) return;
+  await env.KV.put(KV_COOKIE_KEY, cookie);
+}
+
+function mergeCookies(existing, setCookieHeaders) {
+  const map = new Map();
+  for (const pair of existing.split(";")) {
+    const idx = pair.indexOf("=");
+    if (idx === -1) continue;
+    const k = pair.slice(0, idx).trim();
+    const v = pair.slice(idx + 1).trim();
+    if (k) map.set(k, v);
+  }
+  for (const header of setCookieHeaders) {
+    const first = header.split(";")[0].trim();
+    const idx = first.indexOf("=");
+    if (idx === -1) continue;
+    const k = first.slice(0, idx).trim();
+    const v = first.slice(idx + 1).trim();
+    if (k) map.set(k, v);
+  }
+  return Array.from(map.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
+// ─── 批量处理图片添加（支持任意来源）───────────
+
+async function processImageUrls(urls, apiKey, env, manualCategory) {
+  const results = { total: urls.length, added: 0, skipped: 0, errors: [] };
+  for (let i = 0; i < urls.length; i += MAX_API_CONCURRENCY) {
+    const chunk = urls.slice(i, i + MAX_API_CONCURRENCY);
+    const items = await Promise.all(chunk.map(async (rawUrl) => {
+      const u = rawUrl.trim();
+      if (!u) return null;
+      const isWh = u.includes("wallhaven.cc");
+      let width = null, height = null, purity = "sfw", whCategory = null,
+          tagsRaw = "[]", whId = null, thumbnail = null;
+
+      if (isWh) {
+        whId = extractWhId(u);
+        thumbnail = urlToThumb(u);
+        if (whId && apiKey) {
+          const meta = await fetchWhMetadata(whId, apiKey);
+          if (meta) {
+            width = meta.dimension_x; height = meta.dimension_y;
+            purity = meta.purity || "sfw"; whCategory = meta.category;
+            thumbnail = meta.thumbs?.small || thumbnail;
+            tagsRaw = JSON.stringify((meta.tags || []).map(t => t.name));
+          }
+        }
+      }
+
+      const source = isWh ? "wallhaven" : "unknown";
+      let category;
+      if (manualCategory && manualCategory !== "auto") {
+        category = manualCategory;
+      } else {
+        category = classifyCategory(width, height);
+      }
+      const ratio = width && height ? (width / height).toFixed(2) : null;
+      return { whId, source, url: u, thumbnail, width, height, ratio, category, purity, whCategory, tagsRaw };
+    }));
+    for (const item of items) {
+      if (!item) continue;
+      try {
+        const r = await env.DB.prepare(`
+          INSERT OR IGNORE INTO images (wh_id,source,url,thumbnail,width,height,ratio,category,purity,wh_category,tags_raw)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        `).bind(
+          item.whId, item.source, item.url, item.thumbnail,
+          item.width, item.height, item.ratio, item.category,
+          item.purity, item.whCategory, item.tagsRaw,
+        ).run();
+        if (r.meta.changes > 0) {
+          const newId = r.meta.last_row_id;
+          if (item.tagsRaw !== "[]") {
+            const tags = JSON.parse(item.tagsRaw);
+            if (tags.length > 0) {
+              const tagStmt = env.DB.prepare(
+                "INSERT OR IGNORE INTO image_tags (image_id,tag) VALUES (?,?)"
+              );
+              await env.DB.batch(tags.map(t => tagStmt.bind(newId, t)));
+            }
+          }
+          results.added++;
+        } else {
+          results.skipped++;
+        }
+      } catch (e) {
+        results.errors.push({ url: item.url, error: e.message });
+      }
+    }
+  }
+  return results;
+}
+
+// ─── 路由处理函数 ─────────────────────────
+
+async function handleRoot(request, env, ctx, params, url, cfg) {
+  return json({ status: "ok", message: "Image Proxy is running." });
+}
+
+// ── 代理 ──────────────────────────────────
+
+async function handleProxy(request, env, ctx, params, url, cfg) {
+  const targetUrl = url.searchParams.get("url");
+  if (!targetUrl) return json({ error: 'Missing "url" parameter' }, 400);
+
+  let parsedTarget;
+  try { parsedTarget = new URL(targetUrl); }
+  catch { return json({ error: "Invalid URL" }, 400); }
+
+  if (parsedTarget.protocol !== "https:") return json({ error: "Only HTTPS allowed" }, 403);
+  if (isPrivateHost(parsedTarget.hostname)) return json({ error: "Private address not allowed" }, 403);
+  if (cfg.allowedHosts.length > 0 && !cfg.allowedHosts.includes(parsedTarget.hostname))
+    return json({ error: `Host not allowed: ${parsedTarget.hostname}` }, 403);
+
+  if (!cfg.disableOriginCheck && cfg.allowedOrigins.length > 0) {
+    const origin = request.headers.get("Origin") || "";
+    if (!isOriginAllowed(origin, cfg.allowedOrigins))
+      return json({ error: `Origin not allowed: ${origin}` }, 403);
+  }
+
+  const requestOrigin = request.headers.get("Origin") || "";
+  const cache = caches.default;
+  const cacheKey = new Request(targetUrl);
+  const cached = await cache.match(cacheKey);
+  if (cached) {
+    return addCorsHeaders(
+      new Response(cached.body, {
+        status: cached.status,
+        headers: buildHeaders(
+          cached.headers.get("Content-Type"),
+          cached.headers.get("Content-Length"), "HIT"
+        ),
+      }), requestOrigin, cfg,
+    );
+  }
+
+  const isWallhaven = parsedTarget.hostname.endsWith("wallhaven.cc");
+  const isApiEndpoint = parsedTarget.pathname.startsWith("/api/");
+  const fetchHeaders = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    Referer: isWallhaven ? `${parsedTarget.protocol}//wallhaven.cc/` : `${parsedTarget.protocol}//${parsedTarget.hostname}/`,
+    Accept: "image/webp,image/apng,image/*,*/*;q=0.8",
+    "Accept-Encoding": "gzip, deflate, br",
+  };
+
+  if (isWallhaven) {
+    if (isApiEndpoint && cfg.wallhavenApiKey) fetchHeaders["X-API-Key"] = cfg.wallhavenApiKey;
+    else if (!isApiEndpoint) {
+      const cookie = await getCookie(env);
+      if (cookie) fetchHeaders["Cookie"] = cookie;
+    }
+  }
+
+  let originResponse;
+  try {
+    originResponse = await fetch(new Request(targetUrl, {
+      method: "GET", headers: fetchHeaders, redirect: "follow",
+    }));
+  } catch (e) {
+    return json({ error: `Failed to fetch origin: ${e.message}` }, 502);
+  }
+
+  if (!originResponse.ok) {
+    return json({
+      error: `Origin returned ${originResponse.status}: ${originResponse.statusText}`,
+      target: targetUrl,
+      hint: originResponse.status === 403
+        ? "源站拒绝访问，可能原因：1) Cookie 未初始化或已彻底过期，请重新调用 /admin/set-cookie  2) 源站封禁了 Cloudflare 出口 IP"
+        : originResponse.status === 404 ? "图片不存在或已被删除" : undefined,
+    }, originResponse.status);
+  }
+
+  if (isWallhaven && !isApiEndpoint) {
+    const setCookieHeaders = originResponse.headers.getAll
+      ? originResponse.headers.getAll("Set-Cookie")
+      : [originResponse.headers.get("Set-Cookie")].filter(Boolean);
+    if (setCookieHeaders.length > 0) {
+      ctx.waitUntil((async () => {
+        const existing = await getCookie(env);
+        await saveCookie(env, mergeCookies(existing, setCookieHeaders));
+      })());
+    }
+  }
+
+  const contentType = originResponse.headers.get("Content-Type") || "";
+  if (!contentType.startsWith("image/"))
+    return json({ error: `Not an image: ${contentType}` }, 415);
+
+  const contentLength = originResponse.headers.get("Content-Length");
+  const baseRes = new Response(originResponse.body, {
+    status: 200, headers: buildHeaders(contentType, contentLength, "MISS"),
+  });
+  ctx.waitUntil(cache.put(cacheKey, baseRes.clone()));
+
+  return addCorsHeaders(baseRes, requestOrigin, cfg);
+}
+
+// ── 随机壁纸 ──────────────────────────────
+
+async function handleRandom(request, env, ctx, params, url, cfg) {
+  const category = url.searchParams.get("category");
+  const purity = url.searchParams.get("purity");
+  const album = url.searchParams.get("album");
+  const tag = url.searchParams.get("tag");
+  const doRedirect = url.searchParams.get("redirect") === "1";
+  const useProxy = url.searchParams.get("proxy") !== "0";
+
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+
+  const wheres = [];
+  const binds = [];
+
+  if (category) { wheres.push("i.category = ?"); binds.push(category); }
+  if (purity) {
+    const list = purity.split(",").filter(Boolean);
+    if (list.length) {
+      wheres.push(`i.purity IN (${list.map(() => "?").join(",")})`);
+      binds.push(...list);
+    }
+  }
+  if (album) {
+    wheres.push("i.id IN (SELECT ai.image_id FROM album_images ai JOIN albums a ON ai.album_id=a.id WHERE a.name=?)");
+    binds.push(album);
+  }
+  if (tag) {
+    const list = tag.split(",").filter(Boolean);
+    if (list.length) {
+      wheres.push(`i.id IN (SELECT image_id FROM image_tags WHERE tag IN (${list.map(() => "?").join(",")}))`);
+      binds.push(...list);
+    }
+  }
+
+  const where = wheres.length ? "WHERE " + wheres.join(" AND ") : "";
+  const sql = `SELECT i.* FROM images i ${where} ORDER BY RANDOM() LIMIT 1`;
+  const result = await env.DB.prepare(sql).bind(...binds).all();
+  if (!result.results || !result.results.length)
+    return json({ error: "No matching images found" }, 404);
+
+  const img = result.results[0];
+  const baseUrl = `${url.protocol}//${url.host}`;
+  const imgUrl = useProxy ? `${baseUrl}/proxy?url=${encodeURIComponent(img.url)}` : img.url;
+  const tagsResult = await env.DB.prepare(
+    "SELECT tag FROM image_tags WHERE image_id=? ORDER BY tag"
+  ).bind(img.id).all();
+  const tags = (tagsResult.results || []).map(r => r.tag);
+
+  if (doRedirect) {
+    return new Response(null, {
+      status: 302,
+      headers: { Location: imgUrl, "Access-Control-Allow-Origin": "*" },
+    });
+  }
+
+  return json({
+    id: img.id,
+    url: imgUrl,
+    raw_url: img.url,
+    thumbnail: img.thumbnail,
+    width: img.width,
+    height: img.height,
+    ratio: img.ratio,
+    category: img.category,
+    purity: img.purity,
+    tags,
+    source: img.source,
+  });
+}
+
+// ── 公开图册列表 ──────────────────────────
+
+async function handlePublicAlbums(request, env, ctx, params, url, cfg) {
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  const r = await env.DB.prepare(`
+    SELECT a.id,a.name,a.description,a.cover,a.created_at,
+      (SELECT COUNT(*) FROM album_images WHERE album_id=a.id) AS image_count
+    FROM albums a ORDER BY a.updated_at DESC
+  `).all();
+  return json({ albums: r.results || [] });
+}
+
+// ── Admin: set-cookie ─────────────────────
+
+async function handleSetCookie(request, env, ctx, params, url, cfg) {
+  if (!cfg.adminSecret) return json({ error: "ADMIN_SECRET not configured" }, 503);
+  if (url.searchParams.get("secret") !== cfg.adminSecret) return json({ error: "Invalid secret" }, 401);
+  if (!env.KV) return json({ error: "KV not configured" }, 503);
+  const cookie = url.searchParams.get("cookie");
+  if (!cookie) return json({ error: 'Missing "cookie" parameter' }, 400);
+  await saveCookie(env, cookie);
+  return json({ success: true, message: "Cookie saved." });
+}
+
+// ── Admin: cookie-status ──────────────────
+
+async function handleCookieStatus(request, env, ctx, params, url, cfg) {
+  if (!cfg.adminSecret) return json({ error: "ADMIN_SECRET not configured" }, 503);
+  if (url.searchParams.get("secret") !== cfg.adminSecret) return json({ error: "Invalid secret" }, 401);
+  if (!env.KV) return json({ error: "KV not configured" }, 503);
+  const cookie = await getCookie(env);
+  return json({ has_cookie: !!cookie, preview: cookie ? cookie.slice(0, 20) + "..." : null });
+}
+
+// ── Admin: 管理页面 HTML ──────────────────
+
+async function handleAdminPage(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg)) return html(ADMIN_PAGE_HTML.replace("{{SECRET_OK}}", "false"), 200);
+  return html(ADMIN_PAGE_HTML.replace("{{SECRET_OK}}", "true"), 200);
+}
+
+// ── Admin: 批量添加图片 ───────────────────
+
+async function handleAddImages(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  let text;
+  try { text = await request.text(); }
+  catch { return json({ error: "Cannot read body" }, 400); }
+
+  let urls = [];
+  const ct = request.headers.get("Content-Type") || "";
+  if (ct.includes("application/json")) {
+    try {
+      const body = JSON.parse(text);
+      urls = Array.isArray(body.urls) ? body.urls : (Array.isArray(body) ? body : [text]);
+    } catch { urls = [text]; }
+  } else {
+    urls = text.split("\n").map(s => s.trim()).filter(Boolean);
+  }
+
+  if (!urls.length) return json({ error: "No URLs provided" }, 400);
+  const manualCategory = url.searchParams.get("category") || "auto";
+  if (!["auto", "pc", "mobile"].includes(manualCategory)) {
+    return json({ error: 'category must be auto, pc, or mobile' }, 400);
+  }
+  const results = await processImageUrls(urls, cfg.wallhavenApiKey, env, manualCategory);
+
+  // 如果指定了图册，将本次所有图片（新增+已存在）关联到图册
+  const albumId = url.searchParams.get("album_id");
+  if (albumId && results.total > 0) {
+    const ids = await env.DB.prepare(
+      `SELECT id FROM images WHERE url IN (${urls.map(() => "?").join(",")})`
+    ).bind(...urls).all();
+    if (ids.results && ids.results.length > 0) {
+      const stmt = env.DB.prepare("INSERT OR IGNORE INTO album_images (album_id,image_id) VALUES (?,?)");
+      await env.DB.batch(ids.results.map(img => stmt.bind(albumId, img.id)));
+      await env.DB.prepare("UPDATE albums SET updated_at=datetime('now') WHERE id=?").bind(albumId).run();
+    }
+  }
+
+  return json({ success: true, ...results });
+}
+
+// ── Admin: 删除图片 ──────────────────────
+
+async function handleDeleteImage(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  const id = params.id;
+  await env.DB.prepare("DELETE FROM images WHERE id=?").bind(id).run();
+  return json({ success: true });
+}
+
+// ── Admin: 列出图片 ──────────────────────
+
+async function handleListImages(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  const page = parseInt(url.searchParams.get("page") || "1", 10);
+  const perPage = Math.min(parseInt(url.searchParams.get("per_page") || "24", 10), 100);
+  const albumId = url.searchParams.get("album_id");
+  const offset = (page - 1) * perPage;
+
+  let sql, countSql, binds;
+  if (albumId) {
+    sql = `SELECT i.* FROM images i JOIN album_images ai ON i.id=ai.image_id WHERE ai.album_id=? ORDER BY i.id DESC LIMIT ? OFFSET ?`;
+    countSql = `SELECT COUNT(*) AS c FROM album_images WHERE album_id=?`;
+    binds = [albumId];
+  } else {
+    sql = `SELECT i.* FROM images i ORDER BY i.id DESC LIMIT ? OFFSET ?`;
+    countSql = `SELECT COUNT(*) AS c FROM images`;
+    binds = [];
+  }
+  const countResult = await env.DB.prepare(countSql).bind(...(albumId ? [albumId] : [])).first("c");
+  const items = await env.DB.prepare(sql).bind(...binds, perPage, offset).all();
+  return json({
+    images: items.results || [],
+    page, per_page: perPage, total: countResult || 0,
+  });
+}
+
+// ── Admin: 创建图册 ──────────────────────
+
+async function handleCreateAlbum(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  let body;
+  try { body = await request.json(); }
+  catch { return json({ error: "Invalid JSON" }, 400); }
+  if (!body.name || !body.name.trim()) return json({ error: "name required" }, 400);
+  try {
+    const r = await env.DB.prepare(
+      "INSERT INTO albums (name,description,cover) VALUES (?,?,?)"
+    ).bind(body.name.trim(), body.description || "", body.cover || null).run();
+    return json({ success: true, id: r.meta.last_row_id });
+  } catch (e) {
+    return json({ error: e.message }, 409);
+  }
+}
+
+// ── Admin: 列出图册 ──────────────────────
+
+async function handleListAlbums(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  const r = await env.DB.prepare(`
+    SELECT a.*, (SELECT COUNT(*) FROM album_images WHERE album_id=a.id) AS image_count
+    FROM albums a ORDER BY a.updated_at DESC
+  `).all();
+  return json({ albums: r.results || [] });
+}
+
+// ── Admin: 删除图册 ──────────────────────
+
+async function handleDeleteAlbum(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  await env.DB.prepare("DELETE FROM albums WHERE id=?").bind(params.id).run();
+  return json({ success: true });
+}
+
+// ── Admin: 向图册添加图片 ─────────────────
+
+async function handleAddToAlbum(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  let body;
+  try { body = await request.json(); }
+  catch { return json({ error: "Invalid JSON" }, 400); }
+  const imageIds = Array.isArray(body.image_ids) ? body.image_ids : [body.image_id];
+  const albumId = params.id;
+  if (!imageIds.length) return json({ error: "image_ids required" }, 400);
+  const stmt = env.DB.prepare("INSERT OR IGNORE INTO album_images (album_id,image_id) VALUES (?,?)");
+  await env.DB.batch(imageIds.map(id => stmt.bind(albumId, id)));
+  await env.DB.prepare("UPDATE albums SET updated_at=datetime('now') WHERE id=?").bind(albumId).run();
+  return json({ success: true, added: imageIds.length });
+}
+
+// ── Admin: 从图册移除图片 ─────────────────
+
+async function handleRemoveFromAlbum(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  await env.DB.prepare("DELETE FROM album_images WHERE album_id=? AND image_id=?")
+    .bind(params.id, params.imgId).run();
+  await env.DB.prepare("UPDATE albums SET updated_at=datetime('now') WHERE id=?").bind(params.id).run();
+  return json({ success: true });
+}
+
+// ── Admin: 同步 Wallhaven 收藏 ─────────────
+
+async function handleSyncFavorites(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  if (!cfg.wallhavenApiKey) return json({ error: "WALLHAVEN_API_KEY not configured" }, 503);
+
+  const collectionId = url.searchParams.get("collection_id");
+  const page = parseInt(url.searchParams.get("page") || "1", 10);
+
+  // 没有指定 collection_id → 列出收藏
+  if (!collectionId) {
+    try {
+      const collections = await fetchWhCollections(cfg.wallhavenApiKey);
+      return json({
+        collections,
+        hint: 'Use ?collection_id=N&page=1 to sync a collection, syncs as album "Wallhaven - {label}"',
+      });
+    } catch (e) {
+      return json({ error: e.message }, 502);
+    }
+  }
+
+  if (!cfg.wallhavenUsername) return json({ error: "WALLHAVEN_USERNAME not configured" }, 503);
+
+  try {
+    const data = await fetchCollectionPage(cfg.wallhavenUsername, collectionId, page, cfg.wallhavenApiKey);
+    const wallpapers = data.data || [];
+    const meta = data.meta || {};
+
+    // 获取收藏标签名
+    const collections = await fetchWhCollections(cfg.wallhavenApiKey);
+    const coll = collections.find(c => String(c.id) === String(collectionId));
+    const albumLabel = coll ? `Wallhaven - ${coll.label}` : `Wallhaven Collection ${collectionId}`;
+
+    // 确保图册存在
+    let album;
+    const existing = await env.DB.prepare("SELECT * FROM albums WHERE name=?").bind(albumLabel).first();
+    if (existing) {
+      album = existing;
+    } else {
+      const r = await env.DB.prepare("INSERT INTO albums (name) VALUES (?)").bind(albumLabel).run();
+      album = { id: r.meta.last_row_id };
+    }
+
+    // 处理壁纸
+    const urls = wallpapers.map(w => w.path).filter(Boolean);
+    const processResults = await processImageUrls(urls, cfg.wallhavenApiKey, env, "auto");
+
+    // 将新图片加入图册
+    if (processResults.added > 0) {
+      const newImages = await env.DB.prepare(
+        `SELECT id FROM images WHERE url IN (${urls.map(() => "?").join(",")})`
+      ).bind(...urls).all();
+      const stmt = env.DB.prepare("INSERT OR IGNORE INTO album_images (album_id,image_id) VALUES (?,?)");
+      await env.DB.batch((newImages.results || []).map(img => stmt.bind(album.id, img.id)));
+      await env.DB.prepare("UPDATE albums SET updated_at=datetime('now'),cover=COALESCE(?,cover) WHERE id=?")
+        .bind(wallpapers[0]?.thumbs?.small || null, album.id).run();
+    }
+
+    return json({
+      success: true,
+      album: albumLabel,
+      album_id: album.id,
+      page: meta.current_page || page,
+      total_pages: meta.last_page || 1,
+      total: meta.total || 0,
+      ...processResults,
+    });
+  } catch (e) {
+    return json({ error: e.message }, 502);
+  }
+}
+
+// ─── 主入口 ───────────────────────────────
+
+export default {
+  async fetch(request, env, ctx) {
+    if (request.method === "OPTIONS") {
+      const cfg = loadConfig(env);
+      return handleCors(request, cfg);
+    }
+
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+    const cfg = loadConfig(env);
+    const match = matchRoute(request.method, pathname);
+
+    if (!match) {
+      return json({ error: "Not Found", path: pathname }, 404);
+    }
+
+    // Ensure DB is initialized on first request
+    if (env.DB && !dbInitialized && match.handler !== "handleRoot" && match.handler !== "handleProxy") {
+      await ensureDB(env);
+    }
+
+    try {
+      const handlers = {
+        handleRoot, handleProxy, handleRandom, handlePublicAlbums,
+        handleSetCookie, handleCookieStatus, handleAdminPage,
+        handleAddImages, handleDeleteImage, handleListImages,
+        handleCreateAlbum, handleListAlbums, handleDeleteAlbum,
+        handleAddToAlbum, handleRemoveFromAlbum, handleSyncFavorites,
+      };
+      const fn = handlers[match.handler];
+      if (!fn) return json({ error: "Handler not found" }, 500);
+
+      return await fn(request, env, ctx, match.params, url, cfg);
+    } catch (e) {
+      return json({ error: e.message || "Internal error" }, 500);
+    }
+  },
+};
+
+// ─── 内嵌管理页面 HTML ─────────────────────
+
+function getAdminPageHTML() {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>图片代理管理</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#0f172a;color:#e2e8f0;min-height:100vh}
+.hidden{display:none!important}
+.container{max-width:1200px;margin:0 auto;padding:20px}
+.auth-box{max-width:400px;margin:100px auto;text-align:center}
+.auth-box h1{margin-bottom:24px;font-size:24px}
+.auth-box input{width:100%;padding:12px;border:1px solid #334155;border-radius:8px;background:#1e293b;color:#e2e8f0;font-size:16px;margin-bottom:12px}
+.auth-box button{width:100%;padding:12px;background:#3b82f6;color:#fff;border:none;border-radius:8px;font-size:16px;cursor:pointer}
+.auth-box .error{color:#ef4444;margin-top:8px}
+.header{display:flex;justify-content:space-between;align-items:center;padding:16px 20px;background:#1e293b;border-bottom:1px solid #334155}
+.header h1{font-size:18px;color:#94a3b8}
+.header .user{font-size:14px;color:#64748b}
+.tabs{display:flex;gap:0;background:#1e293b;border-bottom:1px solid #334155;overflow-x:auto}
+.tab{padding:12px 24px;cursor:pointer;color:#94a3b8;border-bottom:2px solid transparent;white-space:nowrap;transition:.15s}
+.tab:hover{color:#e2e8f0}
+.tab.active{color:#3b82f6;border-bottom-color:#3b82f6}
+.content{padding:24px 20px}
+.card{background:#1e293b;border-radius:12px;padding:20px;margin-bottom:16px}
+.card h3{font-size:16px;margin-bottom:12px;color:#94a3b8}
+textarea{width:100%;min-height:180px;padding:12px;border:1px solid #334155;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:14px;font-family:monospace;resize:vertical}
+.btn{display:inline-block;padding:10px 20px;border:none;border-radius:8px;font-size:14px;cursor:pointer;transition:.15s}
+.btn-primary{background:#3b82f6;color:#fff}
+.btn-primary:hover{background:#2563eb}
+.btn-danger{background:#ef4444;color:#fff}
+.btn-danger:hover{background:#dc2626}
+.btn-sm{padding:6px 12px;font-size:12px}
+.mt-12{margin-top:12px}
+.mb-12{margin-bottom:12px}
+.flex{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px}
+.grid-item{background:#0f172a;border-radius:8px;overflow:hidden;position:relative}
+.grid-item img{width:100%;height:150px;object-fit:cover;display:block}
+.grid-item .info{padding:8px;font-size:12px;color:#94a3b8}
+.grid-item .info .id{color:#64748b;font-size:10px}
+.grid-item .del-btn{position:absolute;top:4px;right:4px;background:rgba(239,68,68,.8);color:#fff;border:none;border-radius:4px;width:24px;height:24px;cursor:pointer;font-size:14px;line-height:24px;text-align:center;opacity:0;transition:.15s}
+.grid-item:hover .del-btn{opacity:1}
+.grid-item .badge{position:absolute;top:4px;left:4px;font-size:10px;padding:2px 6px;border-radius:4px;background:rgba(0,0,0,.6);color:#e2e8f0}
+.pagination{display:flex;gap:8px;align-items:center;justify-content:center;margin-top:16px;flex-wrap:wrap}
+.pagination button{padding:6px 14px;background:#334155;color:#e2e8f0;border:none;border-radius:6px;cursor:pointer}
+.pagination button:hover{background:#475569}
+.pagination .info{color:#64748b;font-size:13px}
+.album-list{display:grid;gap:8px}
+.album-item{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;background:#0f172a;border-radius:8px}
+.album-item .name{font-weight:500}
+.album-item .count{color:#64748b;font-size:13px}
+.album-item .actions{display:flex;gap:8px}
+input[type=text]{width:100%;padding:10px 12px;border:1px solid #334155;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:14px}
+select{padding:10px 12px;border:1px solid #334155;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:14px}
+.toast{position:fixed;bottom:24px;right:24px;padding:12px 20px;border-radius:8px;color:#fff;font-size:14px;z-index:100;animation:fadeIn .3s}
+.toast-success{background:#22c55e}
+.toast-error{background:#ef4444}
+.toast-info{background:#3b82f6}
+@keyframes fadeIn{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
+.empty{text-align:center;padding:40px;color:#64748b}
+hr{border:none;border-top:1px solid #334155;margin:16px 0}
+.sync-info{font-size:13px;color:#94a3b8;margin-top:8px}
+.loading{text-align:center;padding:40px;color:#64748b}
+</style></head>
+<body>
+<div id="app"></div>
+<script>
+const SCRIPT_MODE = {{SECRET_OK}};
+const S = new URLSearchParams(location.search).get("secret") || "";
+
+function qs(params){const p=new URLSearchParams(params);p.set("secret",S);return p.toString()}
+async function api(method,path,body){
+  const opt={method,headers:{}};
+  if(body){opt.headers["Content-Type"]="application/json";opt.body=JSON.stringify(body)}
+  const sep=path.includes("?")?"&":"?";const r=await fetch(path+sep+qs({}),opt);
+  return r.json();
+}
+async function apiPost(path,body){return api("POST",path,body)}
+async function apiDel(path){return api("DELETE",path)}
+
+function toast(msg,type="success"){
+  const d=document.createElement("div");
+  d.className="toast toast-"+type;
+  d.textContent=msg;
+  document.body.appendChild(d);
+  setTimeout(()=>d.remove(),3000);
+}
+
+// ─── Auth Gate ───
+if(!SCRIPT_MODE){
+  document.getElementById("app").innerHTML=\`
+<div class="auth-box">
+  <h1>🔐 图片代理管理</h1>
+  <input type="password" id="secretInput" placeholder="输入 ADMIN_SECRET">
+  <button onclick="login()">验证</button>
+  <div class="error hidden" id="authError">密钥验证失败</div>
+</div>\`;
+  window.login=function(){
+    const v=document.getElementById("secretInput").value;
+    if(!v)return;
+    location.href="/admin?secret="+encodeURIComponent(v);
+  };
+  throw null; // stop rendering
+}
+
+// ─── App ───
+const state={tab:"add",albums:[],images:[],totalImages:0,page:1,perPage:24,loading:false,syncCollections:[],catRadio:"auto"};
+
+const app=document.getElementById("app");
+
+async function loadAlbums(){
+  const r=await api("GET","/admin/albums");
+  if(r.albums)state.albums=r.albums;
+}
+async function loadImages(page){
+  state.loading=true;render();
+  const albumId=document.getElementById("browseAlbumFilter")?.value||"";
+  let path="/admin/images?page="+page+"&per_page="+state.perPage;
+  if(albumId)path+="&album_id="+albumId;
+  const r=await api("GET",path);
+  if(r.images){state.images=r.images;state.totalImages=r.total;state.page=r.page}
+  state.loading=false;render();
+}
+
+function render(){
+  const tab=state.tab;
+  app.innerHTML=\`
+<div class="header">
+  <h1>🖼 图片代理管理</h1>
+  <span class="user">总数: \${state.totalImages||0}</span>
+</div>
+<div class="tabs">
+  <div class="tab\${tab==="add"?" active":""}" onclick="switchTab('add')">📥 批量添加</div>
+  <div class="tab\${tab==="albums"?" active":""}" onclick="switchTab('albums')">📚 图册</div>
+  <div class="tab\${tab==="browse"?" active":""}" onclick="switchTab('browse')">🖼 浏览</div>
+  <div class="tab\${tab==="sync"?" active":""}" onclick="switchTab('sync')">🔄 Wallhaven</div>
+  <div class="tab\${tab==="cookie"?" active":""}" onclick="switchTab('cookie')">🍪 Cookie</div>
+</div>
+<div class="content">\${renderTab(tab)}</div>\`;
+}
+
+function renderTab(tab){
+  if(tab==="add")return renderAdd();
+  if(tab==="albums")return renderAlbums();
+  if(tab==="browse")return renderBrowse();
+  if(tab==="sync")return renderSync();
+  if(tab==="cookie")return renderCookie();
+}
+
+function renderAdd(){return\`
+<div class="card">
+  <h3>批量添加图片</h3>
+  <p style="color:#64748b;font-size:13px;margin-bottom:12px">每行一个图片链接（任意来源），Wallhaven 链接会自动获取元数据</p>
+  <div class="flex mb-12" style="gap:16px">
+    <label style="display:flex;align-items:center;gap:4px;cursor:pointer;color:#94a3b8">
+      <input type="radio" name="catRadio" value="auto" checked onchange="state.catRadio='auto'"> 自动识别
+    </label>
+    <label style="display:flex;align-items:center;gap:4px;cursor:pointer;color:#94a3b8">
+      <input type="radio" name="catRadio" value="pc" onchange="state.catRadio='pc'"> PC / 横屏
+    </label>
+    <label style="display:flex;align-items:center;gap:4px;cursor:pointer;color:#94a3b8">
+      <input type="radio" name="catRadio" value="mobile" onchange="state.catRadio='mobile'"> 移动 / 竖屏
+    </label>
+  </div>
+  <textarea id="addUrls" placeholder="https://w.wallhaven.cc/full/rd/wallhaven-rdlgdq.png\\nhttps://example.com/some-image.jpg"></textarea>
+  <div class="flex mt-12">
+    <select id="addAlbum"><option value="">不加入图册</option>\${state.albums.map(a=>'<option value="'+a.id+'">'+a.name+'</option>').join("")}</select>
+    <button class="btn btn-primary" onclick="doAdd()" id="addBtn">添加</button>
+  </div>
+  <div id="addResult" class="mt-12"></div>
+</div>
+<div class="card">
+  <h3>新建图册</h3>
+  <div class="flex">
+    <input type="text" id="newAlbumName" placeholder="图册名称" style="flex:1">
+    <button class="btn btn-primary" onclick="doCreateAlbum()">创建</button>
+  </div>
+</div>\`;}
+
+function renderAlbums(){return\`
+<div class="card">
+  <h3>图册列表</h3>
+  \${state.albums.length===0?'<div class="empty">暂无图册</div>':''}
+  <div class="album-list">
+    \${state.albums.map(a=>'<div class="album-item"><div><div class="name">'+a.name+'</div><div class="count">'+a.image_count+' 张</div></div><div class="actions"><button class="btn btn-sm btn-danger" onclick="doDeleteAlbum('+a.id+')">删除</button></div></div>').join("")}
+  </div>
+</div>\`;}
+
+function renderBrowse(){return\`
+<div class="card" style="padding-bottom:8px">
+  <div class="flex">
+    <select id="browseAlbumFilter" onchange="loadImages(1)">
+      <option value="">全部图片</option>
+      \${state.albums.map(a=>'<option value="'+a.id+'">'+a.name+'</option>').join("")}
+    </select>
+    <span style="color:#64748b;font-size:13px;margin-left:auto">共 \${state.totalImages} 张</span>
+  </div>
+</div>
+\${state.loading?'<div class="loading">加载中...</div>':state.images.length===0?'<div class="empty">暂无图片</div>':''}
+<div class="grid">\${state.images.map(img=>'<div class="grid-item"><img src="/proxy?url='+encodeURIComponent(img.thumbnail||img.url)+'" loading="lazy" onerror="this.style.display=\\'none\\'" referrerpolicy="no-referrer"><button class="del-btn" onclick="doDeleteImage('+img.id+')">×</button><div class="badge">'+(img.category||'')+'</div><div class="info">'+((img.width||'?')+'×'+(img.height||'?')+' · '+(img.purity||'?'))+'<div class="id">#'+img.id+'</div></div></div>').join("")}
+</div>
+\${state.totalImages>state.perPage?'<div class="pagination">':''}
+\${state.totalImages>state.perPage?'<button onclick="loadImages('+(state.page-1)+')" '+(state.page<=1?'disabled':'')+'>← 上一页</button>':''}
+\${state.totalImages>state.perPage?'<span class="info">第 '+state.page+'/'+Math.ceil(state.totalImages/state.perPage)+' 页</span>':''}
+\${state.totalImages>state.perPage?'<button onclick="loadImages('+(state.page+1)+')" '+(state.page>=Math.ceil(state.totalImages/state.perPage)?'disabled':'')+'>下一页 →</button>':''}
+\${state.totalImages>state.perPage?'</div>':''}\`;}
+
+function renderSync(){return\`
+<div class="card">
+  <h3>从 Wallhaven 同步收藏</h3>
+  <p style="color:#64748b;font-size:13px;margin-bottom:12px">先列出收藏列表，然后逐页同步到本地图册</p>
+  <button class="btn btn-primary" onclick="doListCollections()">列出收藏</button>
+  <div id="syncCollectionsList" class="mt-12"></div>
+</div>
+<div class="card" id="syncProgress" style="display:none">
+  <h3>同步进度</h3>
+  <div id="syncProgressInfo"></div>
+</div>\`;}
+
+function renderCookie(){return\`
+<div class="card">
+  <h3>Cookie 状态</h3>
+  <p style="color:#64748b;font-size:13px;margin-bottom:12px">Cookie 用于访问 Wallhaven 会员/R18 图片</p>
+  <div id="cookieStatus">查询中...</div>
+</div>
+<div class="card">
+  <h3>更新 Cookie</h3>
+  <p style="color:#64748b;font-size:13px;margin-bottom:12px">从浏览器 DevTools > Application > Cookies > wallhaven.cc 复制完整 Cookie 字符串</p>
+  <textarea id="cookieInput" placeholder="remember_token=xxx; laravel_session=xxx" style="min-height:80px"></textarea>
+  <button class="btn btn-primary mt-12" onclick="doSetCookie()">保存 Cookie</button>
+  <div id="cookieResult" class="mt-12"></div>
+</div>\`;}
+
+// ─── Actions ───
+window.switchTab=function(t){state.tab=t;render();if(t==="browse")loadImages(1);if(t==="albums")loadAlbums().then(render);if(t==="cookie")loadCookieStatus()};
+window.doAdd=async function(){
+  const text=document.getElementById("addUrls").value;
+  if(!text.trim())return toast("请先粘贴图片地址","error");
+  const albumId=document.getElementById("addAlbum").value;
+  const cat=state.catRadio||"auto";
+  const btn=document.getElementById("addBtn");
+  btn.disabled=true;btn.textContent="处理中...";
+  try {
+    const params={category:cat};
+    if(albumId)params.album_id=albumId;
+    const r=await fetch("/admin/images/add?"+qs(params),{method:"POST",body:text});
+    const data=await r.json();
+    document.getElementById("addResult").innerHTML='<div style="font-size:13px;color:'+(data.success?'#22c55e':'#ef4444')+'">添加: '+data.added+' 跳过: '+data.skipped+' 错误: '+data.errors?.length+'</div>';
+    toast("添加完成: "+data.added+" 张");
+    loadAlbums();
+  } catch(e) {
+    toast("请求失败: "+e.message,"error");
+  }
+  btn.disabled=false;btn.textContent="添加";
+};
+
+window.doCreateAlbum=async function(){
+  const name=document.getElementById("newAlbumName").value.trim();
+  if(!name)return toast("请输入图册名称","error");
+  const r=await apiPost("/admin/albums",{name});
+  if(r.success){toast("图册已创建");document.getElementById("newAlbumName").value="";loadAlbums().then(render)}
+  else toast(r.error,"error");
+};
+
+window.doDeleteAlbum=async function(id){
+  if(!confirm("确认删除此图册？图片本身不会删除"))return;
+  await apiDel("/admin/albums/"+id);
+  toast("已删除");
+  loadAlbums().then(render);
+};
+
+window.doDeleteImage=async function(id){
+  if(!confirm("确认删除此图片？"))return;
+  await apiDel("/admin/images/"+id);
+  toast("已删除");
+  loadImages(state.page);
+};
+
+window.doListCollections=async function(){
+  const div=document.getElementById("syncCollectionsList");
+  div.innerHTML='<div class="loading">加载中...</div>';
+  const r=await api("GET","/admin/sync/favorites");
+  if(r.collections){
+    if(!r.collections.length){div.innerHTML='<div class="empty">无收藏，或 WALLHAVEN_API_KEY 配置有误</div>';return}
+    div.innerHTML='<div style="display:grid;gap:8px">'+r.collections.map(c=>'<div class="album-item"><div><div class="name">'+c.label+'</div><div class="count">'+c.count+' 张'+(c.public?' · 公开':' · 私密')+'</div></div><div class="actions"><button class="btn btn-sm btn-primary" onclick="doSyncPage('+c.id+',1)">同步第1页</button></div></div>').join("")+'</div>';
+    state.syncCollections=r.collections;
+  } else {
+    div.innerHTML='<div style="color:#ef4444">'+(r.error||"获取失败")+'</div>';
+  }
+};
+
+window.doSyncPage=async function(collId,page){
+  const div=document.getElementById("syncProgress");
+  const info=document.getElementById("syncProgressInfo");
+  div.style.display="block";
+  info.innerHTML='<span class="loading">同步第 '+page+' 页...</span>';
+  const r=await apiPost("/admin/sync/favorites?collection_id="+collId+"&page="+page);
+  info.innerHTML='<div class="sync-info">页面: '+r.page+'/'+r.total_pages+' | 新增: '+r.added+' | 跳过: '+r.skipped+' | 错误: '+r.errors?.length+'</div>';
+  if(r.success&&r.album)toast('已同步到图册 "'+r.album+'"');
+  else toast(r.error||"同步失败","error");
+  loadAlbums();
+  if(r.page&&r.total_pages&&r.page<r.total_pages){
+    info.innerHTML+='<button class="btn btn-sm btn-primary mt-12" onclick="doSyncPage('+collId+','+(r.page+1)+')">继续同步第 '+(r.page+1)+' 页</button>';
+  }
+};
+
+window.loadCookieStatus=async function(){
+  const div=document.getElementById("cookieStatus");
+  if(!div)return;
+  div.textContent="查询中...";
+  const r=await api("GET","/admin/cookie-status");
+  div.innerHTML=r.has_cookie?'<span style="color:#22c55e">✅ Cookie 存在</span> 预览: '+r.preview:'<span style="color:#ef4444">❌ Cookie 未设置或已过期</span>';
+};
+
+window.doSetCookie=async function(){
+  const cookie=document.getElementById("cookieInput").value.trim();
+  if(!cookie)return toast("请粘贴 Cookie 字符串","error");
+  const r=await fetch("/admin/set-cookie?"+qs({cookie:encodeURIComponent(cookie)}));
+  const data=await r.json();
+  if(data.success){toast("Cookie 已保存");loadCookieStatus();document.getElementById("cookieInput").value=""}
+  else toast(data.error||"保存失败","error");
+};
+
+// ─── Init ───
+(async function init(){
+  await loadAlbums();
+  render();
+  if(state.albums.length===0)state.tab="add";
+  render();
+})();
+<\/script>
+</body>
+</html>`;
 }
