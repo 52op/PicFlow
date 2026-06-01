@@ -613,6 +613,11 @@ async function handleRandom(request, env, ctx, params, url, cfg) {
     }
   }
   if (album) {
+    const albumRec = await env.DB.prepare("SELECT * FROM albums WHERE alias=?").bind(album).first();
+    if (!albumRec) return json({ error: "Album not found" }, 404);
+    if (!albumRec.is_public && !checkSecret(url, cfg, request)) {
+      return json({ error: "Album not found" }, 404);
+    }
     wheres.push("i.id IN (SELECT ai.image_id FROM album_images ai JOIN albums a ON ai.album_id=a.id WHERE a.alias=?)");
     binds.push(album);
   }
