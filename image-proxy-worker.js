@@ -1692,7 +1692,7 @@ function renderAlbums(){return\`
   <h3>图册列表</h3>
   \${state.albums.length===0?'<div class="empty">暂无图册</div>':''}
   <div class="album-list">
-    \${state.albums.map(a=>'<div class="album-item"><div style="cursor:pointer;flex:1" onclick="switchTab(\\'browse\\','+a.id+')"><div class="name">'+a.name+'</div><div class="count">'+a.image_count+' 张</div></div><div class="actions"><button class="btn btn-sm outline" onclick="event.stopPropagation();doShowAlbumUrl('+a.id+',\\''+a.name.replace(/'/g,"\\'")+'\\',\\''+(a.alias||'')+'\\')" title="调用示例">🔗</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doScanAlbumMeta('+a.id+',event.shiftKey)" title="Shift+点击强制全量重刷">📡</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doEditAlbum('+a.id+')" title="编辑">✏️</button><button class="btn btn-sm btn-danger" onclick="event.stopPropagation();doDeleteAlbum('+a.id+')">删除</button></div></div>').join("")}
+    \${state.albums.map(a=>'<div class="album-item"><div style="cursor:pointer;flex:1" onclick="switchTab(\\'browse\\','+a.id+')"><div class="name">'+a.name+'</div><div class="count">'+a.image_count+' 张</div></div><div class="actions"><button class="btn btn-sm outline" onclick="event.stopPropagation();doShowAlbumUrl('+a.id+',\\''+a.name.replace(/'/g,"\\'")+'\\',\\''+(a.alias||'')+'\\')" title="调用示例">🔗</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doScanAlbumMeta('+a.id+',event.shiftKey)" title="Shift+点击强制全量重刷">📡</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doTogglePublic('+a.id+','+(a.is_public?1:0)+')" title="切换公开/私有">'+(a.is_public?'\uD83C\uDF10':'\uD83D\uDD12')+'</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doEditAlbum('+a.id+')" title="编辑">✏️</button><button class="btn btn-sm btn-danger" onclick="event.stopPropagation();doDeleteAlbum('+a.id+')">删除</button></div></div>').join("")}
   </div>
 </div>\`;}
 
@@ -1811,7 +1811,7 @@ window.switchTab=function(t,albumId){
 window.doShowAlbumUrl=function(id,name,alias){
   const base=location.origin;
   const key=alias||id;
-  const html='<div class="modal-overlay" onclick="if(event.target===this)this.remove()"><div class="modal"><h3 style="margin-bottom:12px">📎 '+name+'</h3>'
+  const html='<div class="modal-overlay" onclick="if(event.target===this)this.remove()"><div class="modal-card"><h3 style="margin-bottom:12px">📎 '+name+'</h3>'
     +'<label style="font-size:12px;color:#94a3b8">JSON — 自动识别设备（默认手机→mobile/桌面→pc）</label>'
     +'<div class="url-row"><input class="inp url-inp" readonly value="'+base+'/random?album='+key+'" id="url1"><button class="btn btn-sm btn-primary" onclick="copyUrl(\\'url1\\')">复制</button></div>'
     +'<label style="font-size:12px;color:#94a3b8;margin-top:8px;display:block">JSON — 指定横屏 pc</label>'
@@ -1886,25 +1886,34 @@ window.doDeleteImage=async function(id){
   loadImages(state.page);
 };
 
+// ─── 切换公开/私有 ───
+window.doTogglePublic=async function(id,cur){
+  const v=cur?0:1;
+  await api("PUT","/admin/albums/"+id,{is_public:v});
+  toast(v?"已设为公开":"已设为私有");
+  loadAlbums().then(render);
+};
 // ─── 图册编辑 ───
 window.doEditAlbum=async function(id){
   const cur=state.albums.find(a=>a.id===id);
   if(!cur)return;
-  const h=document.createElement("div");
-  h.innerHTML='<div class="modal-overlay" onclick="if(event.target===this)this.remove()"><div class="modal"><h3 style="margin-bottom:12px">编辑图册</h3>'
-    +'<label style="font-size:12px;color:#94a3b8">名称</label>'
+  const overlay=document.createElement("div");
+  overlay.className="modal-overlay";
+  overlay.onclick=function(e){if(e.target===this)this.remove()};
+  overlay.innerHTML='<div class="modal-card"><h3>编辑图册</h3>'
+    +'<label>名称</label>'
     +'<input class="inp" id="ea_name" value="'+cur.name.replace(/"/g,'&quot;')+'" style="width:100%;margin-bottom:8px;box-sizing:border-box">'
-    +'<label style="font-size:12px;color:#94a3b8">别名（用于 URL 调用）</label>'
+    +'<label>别名（用于 URL 调用）</label>'
     +'<input class="inp" id="ea_alias" value="'+(cur.alias||'').replace(/"/g,'&quot;')+'" style="width:100%;margin-bottom:8px;box-sizing:border-box">'
-    +'<label style="font-size:12px;color:#94a3b8">描述</label>'
+    +'<label>描述</label>'
     +'<textarea class="inp" id="ea_desc" rows="3" style="width:100%;margin-bottom:8px;box-sizing:border-box;resize:vertical">'+(cur.description||'').replace(/"/g,'&quot;')+'</textarea>'
     +'<label style="display:flex;align-items:center;gap:8px;margin-bottom:12px;cursor:pointer">'
     +'<input type="checkbox" id="ea_public"'+(cur.is_public?' checked':'')+'>'
     +'<span id="ea_public_label">'+(cur.is_public?'\uD83C\uDF10 公开':' \uD83D\uDD12 私有')+'</span></label>'
-    +'<div style="text-align:right;display:flex;gap:8px;justify-content:flex-end">'
+    +'<div class="modal-actions">'
     +'<button class="btn" onclick="this.closest(\\'.modal-overlay\\').remove()">取消</button>'
-    +'<button class="btn btn-primary" id="ea_save">保存</button></div></div></div>';
-  document.body.appendChild(h.firstElementChild);
+    +'<button class="btn btn-primary" id="ea_save">保存</button></div></div>';
+  document.body.appendChild(overlay);
   document.getElementById("ea_public").addEventListener("change",function(){
     document.getElementById("ea_public_label").textContent=this.checked?'\uD83C\uDF10 公开':'\uD83D\uDD12 私有';
   });
@@ -1917,7 +1926,7 @@ window.doEditAlbum=async function(id){
     body.is_public=document.getElementById("ea_public").checked;
     await api("PUT","/admin/albums/"+id,body);
     toast("已保存");
-    h.remove();
+    overlay.remove();
     loadAlbums().then(render);
   });
 };
