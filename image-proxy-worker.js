@@ -1019,7 +1019,7 @@ export default {
 
     try {
       const handlers = {
-        handleRoot, handleProxy, handleRandom, handlePublicAlbums,
+        handleRoot, handleProxy, handleRandom, handlePublicAlbums, handlePublicAlbumDetail,
         handleSetCookie, handleCookieStatus, handleAdminPage,
         handleAddImages, handleDeleteImage, handleListImages,
         handleCreateAlbum, handleListAlbums, handleDeleteAlbum,
@@ -1346,12 +1346,16 @@ window.switchTab=function(t,albumId){state.tab=t;render();if(t==="browse"){if(al
 window.doShowAlbumUrl=function(id,name){
   const base=location.origin;
   const html='<div class="modal-overlay" onclick="if(event.target===this)this.remove()"><div class="modal"><h3 style="margin-bottom:12px">📎 '+name+'</h3>'
-    +'<label style="font-size:12px;color:#94a3b8">随机获取一张图</label>'
+    +'<label style="font-size:12px;color:#94a3b8">JSON — 自动识别设备（默认手机→mobile/桌面→pc）</label>'
     +'<div class="url-row"><input class="inp url-inp" readonly value="'+base+'/random?album='+id+'" id="url1"><button class="btn btn-sm btn-primary" onclick="copyUrl(\\'url1\\')">复制</button></div>'
-    +'<label style="font-size:12px;color:#94a3b8;margin-top:8px;display:block">JSON 格式（支持分类/过滤）</label>'
-    +'<div class="url-row"><input class="inp url-inp" readonly value="'+base+'/random?album='+id+'&category=pc&purity=sfw" id="url2"><button class="btn btn-sm btn-primary" onclick="copyUrl(\\'url2\\')">复制</button></div>'
-    +'<label style="font-size:12px;color:#94a3b8;margin-top:8px;display:block">列出图册所有图片</label>'
-    +'<div class="url-row"><input class="inp url-inp" readonly value="'+base+'/api/albums/'+id+'" id="url3"><button class="btn btn-sm btn-primary" onclick="copyUrl(\\'url3\\')">复制</button></div>'
+    +'<label style="font-size:12px;color:#94a3b8;margin-top:8px;display:block">JSON — 指定横屏 pc</label>'
+    +'<div class="url-row"><input class="inp url-inp" readonly value="'+base+'/random?album='+id+'&category=pc" id="url2"><button class="btn btn-sm btn-primary" onclick="copyUrl(\\'url2\\')">复制</button></div>'
+    +'<label style="font-size:12px;color:#94a3b8;margin-top:8px;display:block">JSON — 指定比例组 wide</label>'
+    +'<div class="url-row"><input class="inp url-inp" readonly value="'+base+'/random?album='+id+'&ratio_group=16:9" id="url3"><button class="btn btn-sm btn-primary" onclick="copyUrl(\\'url3\\')">复制</button></div>'
+    +'<label style="font-size:12px;color:#94a3b8;margin-top:8px;display:block">直接跳转图片 — 302 重定向</label>'
+    +'<div class="url-row"><input class="inp url-inp" readonly value="'+base+'/random?album='+id+'&redirect=1" id="url4"><button class="btn btn-sm btn-primary" onclick="copyUrl(\\'url4\\')">复制</button></div>'
+    +'<label style="font-size:12px;color:#94a3b8;margin-top:8px;display:block">列出图册所有图片（JSON）</label>'
+    +'<div class="url-row"><input class="inp url-inp" readonly value="'+base+'/api/albums/'+id+'" id="url5"><button class="btn btn-sm btn-primary" onclick="copyUrl(\\'url5\\')">复制</button></div>'
     +'<div style="margin-top:16px;text-align:right"><button class="btn btn-primary" onclick="this.closest(\\'.modal-overlay\\').remove()">关闭</button></div></div></div>';
   const el=document.createElement("div");
   el.innerHTML=html;
