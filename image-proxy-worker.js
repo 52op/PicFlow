@@ -1,3 +1,5 @@
+import { getPublicGalleryHTML, getPublicAlbumHTML } from './public-page.js';
+
 const CACHE_MAX_AGE = 86400;
 const ADMIN_PAGE_HTML = getAdminPageHTML();
 let dbInitialized = false;
@@ -5,7 +7,9 @@ let dbInitialized = false;
 // ─── 路由表 ──────────────────────────────────
 
 const routes = [
-  { method: "GET",    pattern: /^\/$/,                                          handler: "handleRoot" },
+  { method: "GET",    pattern: /^\/health$/,                                    handler: "handleRoot" },
+  { method: "GET",    pattern: /^\/$/,                                          handler: "handlePublicGallery" },
+  { method: "GET",    pattern: /^\/album\/(?<id>\d+)$/,                         handler: "handlePublicAlbum" },
   { method: "GET",    pattern: /^\/proxy$/,                                     handler: "handleProxy" },
   { method: "GET",    pattern: /^\/random$/,                                    handler: "handleRandom" },
   { method: "GET",    pattern: /^\/api\/albums$/,                              handler: "handlePublicAlbums" },
@@ -32,6 +36,7 @@ const routes = [
   { method: "POST",   pattern: /^\/admin\/images\/(?<id>\d+)\/refresh-meta$/,  handler: "handleRefreshImageMeta" },
   { method: "GET",    pattern: /^\/admin\/images\/(?<id>\d+)$/,                handler: "handleGetImage" },
   { method: "PUT",    pattern: /^\/admin\/albums\/(?<id>\d+)$/,                handler: "handleRenameAlbum" },
+  { method: "POST",   pattern: /^\/admin\/albums\/(?<id>\d+)\/public$/,        handler: "handleToggleAlbumPublic" },
 ];
 
 function matchRoute(method, pathname) {
@@ -95,6 +100,8 @@ async function ensureDB(env) {
   // migration: add ratio_group to existing tables (safe to re-run)
   try { await env.DB.prepare("ALTER TABLE images ADD COLUMN ratio_group TEXT DEFAULT 'unknown'").run(); } catch {}
   try { await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_img_ratio_group ON images(ratio_group)").run(); } catch {}
+  // migration: add is_public to albums
+  try { await env.DB.prepare("ALTER TABLE albums ADD COLUMN is_public INTEGER DEFAULT 0").run(); } catch {}
   dbInitialized = true;
   return true;
 }
@@ -1056,6 +1063,44 @@ async function handleRenameAlbum(request, env, ctx, params, url, cfg) {
   return json({ success: true });
 }
 
+// ── Admin: 切换公开状态 ───────────────
+
+async function handleToggleAlbumPublic(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  let body;
+  try { body = await request.json(); }
+  catch { return json({ error: "Invalid JSON" }, 400); }
+  await env.DB.prepare("UPDATE albums SET is_public=?,updated_at=datetime('now') WHERE id=?")
+    .bind(body.is_public ? 1 : 0, params.id).run();
+  return json({ success: true });
+}
+
+// ── 公开页面 ─────────────────────────
+
+async function handlePublicGallery(request, env, ctx, params, url, cfg) {
+  if (!env.DB) return new Response("DB not configured", { status: 503 });
+  const r = await env.DB.prepare(`
+    SELECT a.*,
+      (SELECT i.thumbnail FROM album_images ai JOIN images i ON i.id=ai.image_id WHERE ai.album_id=a.id LIMIT 1) AS cover
+    FROM albums a WHERE a.is_public=1 ORDER BY a.updated_at DESC
+  `).all();
+  const html = getPublicGalleryHTML(r.results || [], url.origin);
+  return new Response(html, { headers: { "Content-Type": "text/html;charset=utf-8" } });
+}
+
+async function handlePublicAlbum(request, env, ctx, params, url, cfg) {
+  if (!env.DB) return new Response("DB not configured", { status: 503 });
+  const album = await env.DB.prepare("SELECT * FROM albums WHERE id=? AND is_public=1").bind(params.id).first();
+  if (!album) return new Response("Album not found", { status: 404 });
+  const r = await env.DB.prepare(`
+    SELECT i.* FROM images i JOIN album_images ai ON ai.image_id=i.id
+    WHERE ai.album_id=? ORDER BY ai.id
+  `).bind(params.id).all();
+  const html = getPublicAlbumHTML(album, r.results || [], url.origin);
+  return new Response(html, { headers: { "Content-Type": "text/html;charset=utf-8" } });
+}
+
 // ── 扫描补元 ──────────────────────────
 
 const SCAN_BATCH_SIZE = 8;     // 每批处理张数（8×1.5s≈12s，安全边界）
@@ -1346,6 +1391,7 @@ export default {
         handleUpdateImage, handleRenameAlbum, handleAdminLogin,
         handleAdminLogout, handleGetSettings, handleSaveSettings, handleSyncFavorites,
         handleRefreshImageMeta, handleScanAlbumMeta, handleScanAlbumMetaStatus,
+        handlePublicGallery, handlePublicAlbum, handleToggleAlbumPublic,
       };
       const fn = handlers[match.handler];
       if (!fn) return json({ error: "Handler not found" }, 500);
@@ -1630,7 +1676,7 @@ function renderAlbums(){return\`
   <h3>图册列表</h3>
   \${state.albums.length===0?'<div class="empty">暂无图册</div>':''}
   <div class="album-list">
-    \${state.albums.map(a=>'<div class="album-item"><div style="cursor:pointer;flex:1" onclick="switchTab(\\'browse\\','+a.id+')"><div class="name">'+a.name+'</div><div class="count">'+a.image_count+' 张</div></div><div class="actions"><button class="btn btn-sm outline" onclick="event.stopPropagation();doShowAlbumUrl('+a.id+',\\''+a.name.replace(/'/g,"\\'")+'\\')">🔗</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doScanAlbumMeta('+a.id+',event.shiftKey)" title="Shift+点击强制全量重刷">📡</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doRenameAlbum('+a.id+')">✏️</button><button class="btn btn-sm btn-danger" onclick="event.stopPropagation();doDeleteAlbum('+a.id+')">删除</button></div></div>').join("")}
+    \${state.albums.map(a=>'<div class="album-item"><div style="cursor:pointer;flex:1" onclick="switchTab(\\'browse\\','+a.id+')"><div class="name">'+a.name+'</div><div class="count">'+a.image_count+' 张</div></div><div class="actions"><button class="btn btn-sm outline" onclick="event.stopPropagation();doShowAlbumUrl('+a.id+',\\''+a.name.replace(/'/g,"\\'")+'\\')">🔗</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doScanAlbumMeta('+a.id+',event.shiftKey)" title="Shift+点击强制全量重刷">📡</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doTogglePublic('+a.id+','+(a.is_public?1:0)+')">'+(a.is_public?'\uD83D\uDD13':'\uD83D\uDD12')+'</button><button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="event.stopPropagation();doRenameAlbum('+a.id+')">✏️</button><button class="btn btn-sm btn-danger" onclick="event.stopPropagation();doDeleteAlbum('+a.id+')">删除</button></div></div>').join("")}
   </div>
 </div>\`;}
 
@@ -1829,6 +1875,12 @@ window.doRenameAlbum=async function(id){
   if(!cur)return;
   const name=prompt("新名称:",cur.name);
   if(name&&name.trim()){await api("PUT","/admin/albums/"+id,{name:name.trim()});toast("已重命名");loadAlbums().then(render)}
+};
+window.doTogglePublic=async function(id,cur){
+  const v=cur?0:1;
+  await apiPost("/admin/albums/"+id+"/public",{is_public:v});
+  toast(v?"已设为公开":"已设为私有");
+  loadAlbums().then(render);
 };
 
 // ─── 图片预览 Lightbox ───
