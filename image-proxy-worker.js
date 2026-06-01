@@ -39,6 +39,8 @@ const routes = [
   { method: "POST",   pattern: /^\/admin\/albums\/(?<id>\d+)\/public$/,        handler: "handleToggleAlbumPublic" },
   { method: "POST",   pattern: /^\/admin\/images\/fix-missing$/,               handler: "handleFixMissingMeta" },
   { method: "GET",    pattern: /^\/admin\/images\/fix-missing\/status$/,       handler: "handleFixMissingMetaStatus" },
+  { method: "POST",   pattern: /^\/admin\/images\/batch-delete$/,               handler: "handleBatchDeleteImages" },
+  { method: "POST",   pattern: /^\/admin\/images\/batch-albums$/,               handler: "handleBatchAlbumImages" },
 ];
 
 function matchRoute(method, pathname) {
@@ -879,36 +881,92 @@ async function handleDeleteImage(request, env, ctx, params, url, cfg) {
   return json({ success: true });
 }
 
+// ── Admin: 批量删除图片 ──────────────────
+
+async function handleBatchDeleteImages(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  let body;
+  try { body = await request.json(); }
+  catch { return json({ error: "Invalid JSON" }, 400); }
+  const ids = body.ids;
+  if (!Array.isArray(ids) || ids.length === 0) return json({ error: "ids required" }, 400);
+  const placeholders = ids.map(() => "?").join(",");
+  await env.DB.prepare(`DELETE FROM images WHERE id IN (${placeholders})`).bind(...ids).run();
+  return json({ success: true, deleted: ids.length });
+}
+
+// ── Admin: 批量绑定图册 ──────────────────
+
+async function handleBatchAlbumImages(request, env, ctx, params, url, cfg) {
+  if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
+  if (!env.DB) return json({ error: "DB not configured" }, 503);
+  let body;
+  try { body = await request.json(); }
+  catch { return json({ error: "Invalid JSON" }, 400); }
+  const ids = body.ids;
+  const albumIds = body.album_ids || [];
+  if (!Array.isArray(ids) || ids.length === 0) return json({ error: "ids required" }, 400);
+  if (!Array.isArray(albumIds)) return json({ error: "album_ids must be array" }, 400);
+  const delStmt = env.DB.prepare("DELETE FROM album_images WHERE image_id=?");
+  const insStmt = env.DB.prepare("INSERT OR IGNORE INTO album_images (album_id,image_id) VALUES (?,?)");
+  const batch = [];
+  for (const id of ids) {
+    batch.push(delStmt.bind(id));
+    for (const aid of albumIds) {
+      batch.push(insStmt.bind(aid, id));
+    }
+  }
+  await env.DB.batch(batch);
+  if (albumIds.length) {
+    const now = new Date().toISOString();
+    const updStmt = env.DB.prepare("UPDATE albums SET updated_at=? WHERE id=?");
+    await env.DB.batch(albumIds.map(aid => updStmt.bind(now, aid)));
+  }
+  return json({ success: true, affected: ids.length });
+}
+
 // ── Admin: 列出图片 ──────────────────────
 
 async function handleListImages(request, env, ctx, params, url, cfg) {
   if (!checkSecret(url, cfg, request)) return json({ error: "Invalid secret" }, 401);
   if (!env.DB) return json({ error: "DB not configured" }, 503);
   const page = parseInt(url.searchParams.get("page") || "1", 10);
-  const perPage = Math.min(parseInt(url.searchParams.get("per_page") || "24", 10), 100);
+  const idsOnly = url.searchParams.get("ids_only");
+  const maxPerPage = idsOnly === "1" ? 10000 : 100;
+  const perPage = Math.min(parseInt(url.searchParams.get("per_page") || "24", 10), maxPerPage);
   const albumId = url.searchParams.get("album_id");
   const category = url.searchParams.get("category");
   const ratioGroup = url.searchParams.get("ratio_group");
   const missingMeta = url.searchParams.get("missing_meta");
+  const noAlbum = url.searchParams.get("no_album");
   const offset = (page - 1) * perPage;
 
   const wheres = [];
   const binds = [];
 
-  if (albumId) { wheres.push("ai.album_id=?"); binds.push(albumId); }
+  if (albumId && !noAlbum) { wheres.push("ai.album_id=?"); binds.push(albumId); }
   if (category) { wheres.push("i.category=?"); binds.push(category); }
   if (ratioGroup) { wheres.push("i.ratio_group=?"); binds.push(ratioGroup); }
   if (missingMeta === "1") { wheres.push("(i.width IS NULL OR i.ratio_group IS NULL OR i.ratio_group='unknown' OR i.category IS NULL OR i.category='')"); }
+  if (noAlbum === "1") { wheres.push("i.id NOT IN (SELECT image_id FROM album_images)"); }
 
+  const selectFields = idsOnly === "1" ? "i.id" : "i.*";
   let sql, countSql;
   const whereClause = wheres.length ? "WHERE " + wheres.join(" AND ") : "";
 
-  if (albumId) {
-    sql = `SELECT i.* FROM images i JOIN album_images ai ON i.id=ai.image_id ${whereClause} ORDER BY i.id DESC LIMIT ? OFFSET ?`;
+  if (albumId && !noAlbum) {
+    sql = `SELECT ${selectFields} FROM images i JOIN album_images ai ON i.id=ai.image_id ${whereClause} ORDER BY i.id DESC LIMIT ? OFFSET ?`;
     countSql = `SELECT COUNT(*) AS c FROM images i JOIN album_images ai ON i.id=ai.image_id ${whereClause}`;
   } else {
-    sql = `SELECT i.* FROM images i ${whereClause} ORDER BY i.id DESC LIMIT ? OFFSET ?`;
+    sql = `SELECT ${selectFields} FROM images i ${whereClause} ORDER BY i.id DESC LIMIT ? OFFSET ?`;
     countSql = `SELECT COUNT(*) AS c FROM images i ${whereClause}`;
+  }
+
+  if (idsOnly === "1") {
+    const allSql = `SELECT i.id FROM images i ${whereClause} ORDER BY i.id DESC`;
+    const items = await env.DB.prepare(allSql).bind(...binds).all();
+    return json({ ids: (items.results || []).map(r => r.id) });
   }
 
   const countResult = await env.DB.prepare(countSql).bind(...binds).first("c");
@@ -1504,6 +1562,7 @@ export default {
         handleRefreshImageMeta, handleScanAlbumMeta, handleScanAlbumMetaStatus,
         handleFixMissingMeta, handleFixMissingMetaStatus,
         handlePublicGallery, handlePublicAlbum, handleToggleAlbumPublic,
+        handleBatchDeleteImages, handleBatchAlbumImages,
       };
       const fn = handlers[match.handler];
       if (!fn) return json({ error: "Handler not found" }, 500);
@@ -1565,7 +1624,11 @@ textarea{width:100%;min-height:180px;padding:12px;border:1px solid #334155;borde
 .grid-item .info .id{color:#64748b;font-size:10px}
 .grid-item .del-btn{position:absolute;top:4px;right:4px;background:rgba(239,68,68,.8);color:#fff;border:none;border-radius:4px;width:24px;height:24px;cursor:pointer;font-size:14px;line-height:24px;text-align:center;opacity:0;transition:.15s}
 .grid-item:hover .del-btn{opacity:1}
-.grid-item .badge{position:absolute;top:4px;left:4px;font-size:10px;padding:2px 6px;border-radius:4px;background:rgba(0,0,0,.6);color:#e2e8f0}
+.grid-item .select-cb{position:absolute;top:4px;left:4px;width:18px;height:18px;cursor:pointer;z-index:3;accent-color:#3b82f6}
+.grid-item .badge{position:absolute;top:28px;left:4px;font-size:10px;padding:2px 6px;border-radius:4px;background:rgba(0,0,0,.6);color:#e2e8f0}
+.batch-bar{display:flex;gap:8px;align-items:center;padding:8px 12px;background:#1e293b;border-radius:8px;margin-bottom:12px}
+.batch-bar .count{color:#94a3b8;font-size:13px}
+.batch-bar .btn{font-size:12px;padding:4px 10px}
 .pagination{display:flex;gap:8px;align-items:center;justify-content:center;margin-top:16px;flex-wrap:wrap}
 .pagination button{padding:6px 14px;background:#334155;color:#e2e8f0;border:none;border-radius:6px;cursor:pointer}
 .pagination button:hover{background:#475569}
@@ -1679,7 +1742,7 @@ window.doLogout=async function(){
 };
 
 // ─── App ───
-const state={tab:"add",albums:[],images:[],totalImages:0,page:1,perPage:24,loading:false,syncCollections:[],catRadio:"auto",currentScanAlbum:0,scanPoll:null};
+const state={tab:"add",albums:[],images:[],totalImages:0,page:1,perPage:24,loading:false,syncCollections:[],catRadio:"auto",currentScanAlbum:0,scanPoll:null,selectedIds:new Set(),selectAllMode:false};
 const lb={open:false,images:[],index:0,zoom:1,rot:0,dx:0,dy:0,dlx:0,dly:0}; // lightbox state
 let _lbDragging=false,_lbStartX=0,_lbStartY=0;
 
@@ -1691,12 +1754,14 @@ function applyHash(){
   if(!h){state.tab="add";render();return}
   const parts=h.split("|");
   const tab=parts[0];const o={tab};
-  for(let i=1;i<parts.length;i++){const kv=parts[i].split("=");if(kv[0]==="p")o.page=parseInt(kv[1],10)||1;else if(kv[0]==="a")o.albumId=kv[1];else if(kv[0]==="c")o.cat=kv[1];else if(kv[0]==="r")o.rg=kv[1]}
+  for(let i=1;i<parts.length;i++){const kv=parts[i].split("=");if(kv[0]==="p")o.page=parseInt(kv[1],10)||1;else if(kv[0]==="a")o.albumId=kv[1];else if(kv[0]==="c")o.cat=kv[1];else if(kv[0]==="r")o.rg=kv[1];else if(kv[0]==="m")o.mm=kv[1];else if(kv[0]==="n")o.na=kv[1]}
   state.tab=o.tab;render();
   if(o.tab==="browse"){
     if(o.albumId){const e=document.getElementById("browseAlbumFilter");if(e)e.value=o.albumId}
     if(o.cat){const e=document.getElementById("browseCatFilter");if(e)e.value=o.cat}
     if(o.rg){const e=document.getElementById("browseRatioFilter");if(e)e.value=o.rg}
+    if(o.mm==="1"){const e=document.getElementById("browseMissingMeta");if(e)e.checked=true}
+    if(o.na==="1"){const e=document.getElementById("browseNoAlbum");if(e)e.checked=true}
     loadImages(o.page||1)
   }else if(o.tab==="albums"){loadAlbums().then(render);if(state.currentScanAlbum)scanResumePoll(state.currentScanAlbum)}
   else if(o.tab==="settings")loadSettings()
@@ -1705,8 +1770,10 @@ function updateBrowseHash(){
   const albumId=document.getElementById("browseAlbumFilter")?.value||"";
   const cat=document.getElementById("browseCatFilter")?.value||"";
   const rg=document.getElementById("browseRatioFilter")?.value||"";
+  const mm=document.getElementById("browseMissingMeta")?.checked?"1":"";
+  const na=document.getElementById("browseNoAlbum")?.checked?"1":"";
   const page=state.page||1;let h="browse";
-  if(page>1)h+="|p="+page;if(albumId)h+="|a="+albumId;if(cat)h+="|c="+cat;if(rg)h+="|r="+rg;
+  if(page>1)h+="|p="+page;if(albumId)h+="|a="+albumId;if(cat)h+="|c="+cat;if(rg)h+="|r="+rg;if(mm)h+="|m=1";if(na)h+="|n=1";
   history.replaceState(null,"","#"+h)
 }
 
@@ -1714,26 +1781,31 @@ async function loadAlbums(){
   const r=await api("GET","/admin/albums");
   if(r.albums)state.albums=r.albums;
 }
+let _prevBrowseFilters = {};
+
 async function loadImages(page){
-  // 读筛选值必须在 render() 之前，否则 DOM 被重建后读到默认值
   const albumId=document.getElementById("browseAlbumFilter")?.value||"";
   const cat=document.getElementById("browseCatFilter")?.value||"";
   const rg=document.getElementById("browseRatioFilter")?.value||"";
   const mm=document.getElementById("browseMissingMeta")?.checked?1:0;
+  const na=document.getElementById("browseNoAlbum")?.checked?1:0;
+  const filters={albumId,cat,rg,mm,na};
+  if(JSON.stringify(filters)!==JSON.stringify(_prevBrowseFilters)){state.selectedIds=new Set();state.selectAllMode=false;_prevBrowseFilters=filters}
   state.loading=true;render();
   let path="/admin/images?page="+page+"&per_page="+state.perPage;
   if(albumId)path+="&album_id="+albumId;
   if(cat)path+="&category="+cat;
   if(rg)path+="&ratio_group="+rg;
   if(mm)path+="&missing_meta=1";
+  if(na)path+="&no_album=1";
   const r=await api("GET",path);
   if(r.images){state.images=r.images;state.totalImages=r.total;state.page=r.page}
   state.loading=false;render();
-  // 恢复 select 选中值（render 重建 DOM 后丢失了）
   if(albumId){const el=document.getElementById("browseAlbumFilter");if(el)el.value=albumId}
   if(cat){const el=document.getElementById("browseCatFilter");if(el)el.value=cat}
   if(rg){const el=document.getElementById("browseRatioFilter");if(el)el.value=rg}
   if(mm){const el=document.getElementById("browseMissingMeta");if(el)el.checked=true}
+  if(na){const el=document.getElementById("browseNoAlbum");if(el)el.checked=true}
   const btn=document.getElementById("fixMissingBtn");
   if(btn)btn.style.display=mm?"":"none";
   updateBrowseHash();
@@ -1829,12 +1901,22 @@ function renderBrowse(){return\`
       <input type="checkbox" id="browseMissingMeta" onchange="loadImages(1)">
       缺元
     </label>
+    <label style="display:flex;align-items:center;gap:4px;font-size:13px;color:#94a3b8;cursor:pointer;white-space:nowrap">
+      <input type="checkbox" id="browseNoAlbum" onchange="loadImages(1)">
+      无图册
+    </label>
     <span style="color:#64748b;font-size:13px;margin-left:auto">共 \${state.totalImages} 张</span>
     <button id="fixMissingBtn" class="btn btn-sm btn-primary" style="display:none" onclick="doFixMissingMeta()">补元</button>
   </div>
 </div>
+<div class="batch-bar" id="batchBar" style="display:\${state.selectedIds.size?'flex':'none'}">
+  <input type="checkbox" id="selectAllCb" \${state.selectAllMode?'checked':''} onchange="doToggleSelectAll(this.checked)">
+  <span class="count">全选 / 已选 <strong id="selCount">\${state.selectedIds.size}</strong> 张</span>
+  <button class="btn btn-sm btn-danger" onclick="doBatchDelete()">批量删除</button>
+  <button class="btn btn-sm" style="background:#334155;color:#e2e8f0" onclick="doBatchBindAlbums()">批量绑定图册</button>
+</div>
 \${state.loading?'<div class="loading">加载中...</div>':state.images.length===0?'<div class="empty">暂无图片</div>':''}
-<div class="grid">\${state.images.map((img,i)=>'<div class="grid-item"><img src="/proxy?url='+encodeURIComponent(img.thumbnail||img.url)+'" loading="lazy" onclick="openLightbox('+i+')" onerror="this.style.display=\\'none\\'"><button class="del-btn" onclick="event.stopPropagation();doDeleteImage('+img.id+')">×</button><button class="edit-btn" onclick="event.stopPropagation();openEditModal('+img.id+')">✎</button><button class="meta-btn" onclick="event.stopPropagation();doQuickRefreshMeta('+img.id+')"'+(img.wh_id?'':' disabled title="非 Wallhaven"')+'>↻</button><div class="badge">'+(img.category||'')+'</div><div class="info">'+((img.width||'?')+'×'+(img.height||'?')+' · '+(img.purity||'?'))+'<br><span style="font-size:10px;color:#64748b">'+(img.ratio_group||'')+' · #'+img.id+'</span></div></div>').join("")}
+<div class="grid">\${state.images.map((img,i)=>'<div class="grid-item"><input type="checkbox" class="select-cb" '+(state.selectedIds.has(img.id)?'checked':'')+' onchange="doToggleSelect('+img.id+',this.checked)" onclick="event.stopPropagation()"><img src="/proxy?url='+encodeURIComponent(img.thumbnail||img.url)+'" loading="lazy" onclick="openLightbox('+i+')" onerror="this.style.display=\\'none\\'"><button class="del-btn" onclick="event.stopPropagation();doDeleteImage('+img.id+')">×</button><button class="edit-btn" onclick="event.stopPropagation();openEditModal('+img.id+')">✎</button><button class="meta-btn" onclick="event.stopPropagation();doQuickRefreshMeta('+img.id+')"'+(img.wh_id?'':' disabled title="非 Wallhaven"')+'>↻</button><div class="badge">'+(img.category||'')+'</div><div class="info">'+((img.width||'?')+'×'+(img.height||'?')+' · '+(img.purity||'?'))+'<br><span style="font-size:10px;color:#64748b">'+(img.ratio_group||'')+' · #'+img.id+'</span></div></div>').join("")}
 </div>
 \${state.totalImages>state.perPage?'<div class="pagination">':''}
 \${state.totalImages>state.perPage?'<button onclick="loadImages('+(state.page-1)+')" '+(state.page<=1?'disabled':'')+'>← 上一页</button>':''}
@@ -1923,7 +2005,7 @@ window.switchTab=function(t,albumId){
   let h=t;if(albumId)h+="|a="+albumId;
   history.replaceState(null,"","#"+h);
   state.tab=t;render();
-  if(t==="browse"){if(albumId){const s=document.getElementById("browseAlbumFilter");if(s)s.value=albumId}loadImages(1)}
+  if(t==="browse"){state.selectedIds=new Set();state.selectAllMode=false;if(albumId){const s=document.getElementById("browseAlbumFilter");if(s)s.value=albumId}loadImages(1)}
   if(t==="albums"){loadAlbums().then(render);if(state.currentScanAlbum)scanResumePoll(state.currentScanAlbum)}
   if(t==="settings")loadSettings()
 };
@@ -2004,6 +2086,82 @@ window.doDeleteImage=async function(id){
   if(!confirm("确认删除此图片？"))return;
   await apiDel("/admin/images/"+id);
   toast("已删除");
+  state.selectedIds.delete(id);
+  loadImages(state.page);
+};
+
+// ─── 多选 ───
+window.doToggleSelect=function(id,checked){
+  if(checked)state.selectedIds.add(id);else state.selectedIds.delete(id);
+  const el=document.getElementById("selCount");if(el)el.textContent=state.selectedIds.size;
+  document.getElementById("batchBar").style.display=state.selectedIds.size?"flex":"none";
+};
+window.doToggleSelectAll=async function(checked){
+  if(!checked){state.selectedIds=new Set();state.selectAllMode=false;render();return}
+  const albumId=document.getElementById("browseAlbumFilter")?.value||"";
+  const cat=document.getElementById("browseCatFilter")?.value||"";
+  const rg=document.getElementById("browseRatioFilter")?.value||"";
+  const mm=document.getElementById("browseMissingMeta")?.checked?1:0;
+  const na=document.getElementById("browseNoAlbum")?.checked?1:0;
+  let path="/admin/images?ids_only=1&per_page=99999";
+  if(albumId)path+="&album_id="+albumId;
+  if(cat)path+="&category="+cat;
+  if(rg)path+="&ratio_group="+rg;
+  if(mm)path+="&missing_meta=1";
+  if(na)path+="&no_album=1";
+  const r=await api("GET",path);
+  state.selectedIds=new Set(r.ids||[]);state.selectAllMode=true;
+  render();
+  // restore filter values after render
+  if(albumId){const el=document.getElementById("browseAlbumFilter");if(el)el.value=albumId}
+  if(cat){const el=document.getElementById("browseCatFilter");if(el)el.value=cat}
+  if(rg){const el=document.getElementById("browseRatioFilter");if(el)el.value=rg}
+  if(mm){const el=document.getElementById("browseMissingMeta");if(el)el.checked=true}
+  if(na){const el=document.getElementById("browseNoAlbum");if(el)el.checked=true}
+  const btn=document.getElementById("fixMissingBtn");
+  if(btn)btn.style.display=mm?"":"none";
+};
+
+// ─── 批量删除 ───
+window.doBatchDelete=async function(){
+  const n=state.selectedIds.size;
+  if(!n)return;
+  if(!confirm("确认删除选中的 "+n+" 张图片？"))return;
+  await apiPost("/admin/images/batch-delete",{ids:[...state.selectedIds]});
+  state.selectedIds=new Set();state.selectAllMode=false;
+  toast("已批量删除 "+n+" 张");
+  loadImages(state.page);
+};
+
+// ─── 批量绑定图册 ───
+window.doBatchBindAlbums=function(){
+  const n=state.selectedIds.size;
+  if(!n)return toast("请先选择图片","info");
+  let el=document.getElementById("batchAlbumModal");
+  if(!el){el=document.createElement("div");el.id="batchAlbumModal";document.body.appendChild(el)}
+  const opts=state.albums.map(a=>'<label style="display:flex;align-items:center;gap:6px;cursor:pointer;padding:4px 0"><input type="checkbox" class="batchAlbumCb" value="'+a.id+'"> '+a.name+'</label>').join("");
+  el.innerHTML=\`
+<div class="modal-overlay" onclick="if(event.target===this)this.remove()">
+  <div class="modal-card">
+    <h3>批量绑定图册 — \${n} 张</h3>
+    <p style="color:#94a3b8;font-size:13px;margin-bottom:8px">选中的图片将替换为以下图册的关联（已有关联将被清除）</p>
+    <div style="max-height:300px;overflow-y:auto;margin-bottom:12px">\${opts}</div>
+    <div class="modal-actions">
+      <button class="btn" onclick="this.closest('.modal-overlay').remove()">取消</button>
+      <button class="btn btn-primary" onclick="doBatchBindConfirm()">确认绑定</button>
+    </div>
+  </div>
+</div>\`;
+};
+window.doBatchBindConfirm=async function(){
+  const ids=[...state.selectedIds];
+  const albumIds=[...document.querySelectorAll(".batchAlbumCb:checked")].map(cb=>parseInt(cb.value,10));
+  const modal=document.getElementById("batchAlbumModal");
+  if(modal)modal.remove();
+  await apiPost("/admin/images/batch-albums",{ids,album_ids:albumIds});
+  state.selectedIds=new Set();state.selectAllMode=false;
+  toast("已为 "+ids.length+" 张图片绑定图册");
+  loadAlbums();
   loadImages(state.page);
 };
 
