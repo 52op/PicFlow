@@ -1,3 +1,4 @@
+// PicFlow — Cloudflare Workers + D1 图片代理、管理与分享平台
 import { getPublicGalleryHTML, getPublicAlbumHTML } from './public-page.js';
 
 const CACHE_MAX_AGE = 86400;
