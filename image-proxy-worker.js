@@ -109,6 +109,8 @@ async function ensureDB(env) {
   // migration: add alias to albums
   try { await env.DB.prepare("ALTER TABLE albums ADD COLUMN alias TEXT DEFAULT ''").run(); } catch {}
   try { await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_album_alias ON albums(alias) WHERE alias != ''").run(); } catch {}
+  // migration: add views counter to albums
+  try { await env.DB.prepare("ALTER TABLE albums ADD COLUMN views INTEGER DEFAULT 0").run(); } catch {}
   dbInitialized = true;
   return true;
 }
@@ -713,12 +715,13 @@ async function handlePublicAlbumDetail(request, env, ctx, params, url, cfg) {
   const albumKey = params.key;
   const album = await env.DB.prepare("SELECT * FROM albums WHERE alias=? OR id=?").bind(albumKey, albumKey).first();
   if (!album) return json({ error: "Album not found" }, 404);
+  ctx.waitUntil(env.DB.prepare("UPDATE albums SET views=views+1 WHERE id=?").bind(album.id).run());
   const images = await env.DB.prepare(`
     SELECT i.* FROM images i
     JOIN album_images ai ON ai.image_id=i.id
     WHERE ai.album_id=? ORDER BY ai.sort_order, i.id
   `).bind(album.id).all();
-  return json({ album, images: images.results || [] });
+  return json({ album: { ...album, views: (album.views || 0) + 1 }, images: images.results || [] });
 }
 
 // ── Admin: set-cookie ─────────────────────
@@ -1196,7 +1199,9 @@ async function handlePublicGallery(request, env, ctx, params, url, cfg) {
       (SELECT i.thumbnail FROM album_images ai JOIN images i ON i.id=ai.image_id WHERE ai.album_id=a.id LIMIT 1) AS cover
     FROM albums a WHERE a.is_public=1 ORDER BY a.updated_at DESC
   `).all();
-  const html = getPublicGalleryHTML(r.results || [], url.origin);
+  const albums = r.results || [];
+  const totalViews = albums.reduce((s, a) => s + (a.views || 0), 0);
+  const html = getPublicGalleryHTML(albums, totalViews, url.origin);
   return new Response(html, { headers: { "Content-Type": "text/html;charset=utf-8" } });
 }
 
@@ -1206,6 +1211,7 @@ async function handlePublicAlbum(request, env, ctx, params, url, cfg) {
   const album = await env.DB.prepare("SELECT * FROM albums WHERE alias=? OR id=?").bind(albumKey, albumKey).first();
   if (!album) return new Response("Album not found", { status: 404 });
   if (!album.is_public) return new Response("Album not found", { status: 404 });
+  ctx.waitUntil(env.DB.prepare("UPDATE albums SET views=views+1 WHERE id=?").bind(album.id).run());
   const r = await env.DB.prepare(`
     SELECT i.* FROM images i JOIN album_images ai ON ai.image_id=i.id
     WHERE ai.album_id=? ORDER BY ai.rowid

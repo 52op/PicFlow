@@ -1,4 +1,4 @@
-export function getPublicGalleryHTML(albums, baseUrl) {
+export function getPublicGalleryHTML(albums, totalViews, baseUrl) {
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -9,6 +9,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;b
 .header{text-align:center;padding:48px 20px 32px}
 .header h1{font-size:28px;margin-bottom:8px}
 .header p{color:#64748b;font-size:14px}
+.header .stats{color:#64748b;font-size:13px;margin-top:6px;display:flex;justify-content:center;gap:12px}
 .grid{max-width:1200px;margin:0 auto;padding:0 20px 60px;display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:20px}
 .card{background:#1e293b;border-radius:12px;overflow:hidden;cursor:pointer;transition:transform .2s,border-color .2s;border:1px solid #334155;text-decoration:none;color:inherit;display:block}
 .card:hover{transform:translateY(-4px);border-color:#3b82f6}
@@ -21,7 +22,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;b
 .empty{text-align:center;padding:80px 20px;color:#64748b;font-size:16px;grid-column:1/-1}
 </style></head>
 <body>
-<div class="header"><h1>🖼 图库</h1><p>公开图册</p></div>
+<div class="header"><h1>🖼 图库</h1><p>公开图册</p><div class="stats"><span>共 ${albums.length} 个图册</span><span>总调用 ${totalViews} 次</span></div></div>
 <div class="grid">${
     albums.length === 0
       ? '<div class="empty">暂无公开图册</div>'
@@ -37,7 +38,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;b
             }</div>
             <div class="card-body">
               <div class="name">${escHtml(a.name)}</div>
-              <div class="meta">${a.image_count || 0} 张图片</div>
+              <div class="meta">${a.image_count || 0} 张图片 · ${a.views || 0} 次调用</div>
             </div>
           </a>`;
         }).join('')
@@ -109,7 +110,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;b
 <div class="header">
   <a href="${baseUrl}/">← 返回</a>
   <h1>${escHtml(album.name)}${album.description ? '<div class="desc">' + escHtml(album.description) + '</div>' : ''}</h1>
-  <span class="count" style="font-size:13px;color:#64748b;white-space:nowrap">${images.length} 张<button class="hint-btn" onclick="showHint()" title="调用示例">?</button></span>
+  <span class="count" style="font-size:13px;color:#64748b;white-space:nowrap">${images.length} 张 · ${album.views || 0} 次调用<button class="hint-btn" onclick="showHint()" title="调用示例">?</button></span>
 </div>
 <div class="filter-bar">
   <select id="filterCat" onchange="applyFilters()">
